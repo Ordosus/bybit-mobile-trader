@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "updated": "2026-12-23T00:58:00+02:00",
+  "min_app_version": 1,
+  "components": {
+    "android_app": { "version": 1, "artifact": "android/app-debug.apk", "sha256": "" },
+    "trader_engine": { "version": 1, "paths": ["src/bybit/", "src/telegram/"] },
+    "scripts": { "version": 1, "paths": ["scripts/"] }
+  },
+  "notes": "Phone agent compares this manifest version against its installed version; on mismatch it downloads and installs listed components. sha256 must be filled per release before publishing."
+}

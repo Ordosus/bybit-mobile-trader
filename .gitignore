@@ -1,0 +1,10 @@
+account.session*
+session.session*
+*oauth_token.json
+*.env
+__pycache__/
+*.log
+*.jsonl
+android/app/build/
+android/.gradle/
+local.properties
