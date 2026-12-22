@@ -21,14 +21,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Generate Gradle wrapper if missing
-        # The wrapper JAR cannot be committed from this PC (no Gradle/SDK here),
-        # so the runner regenerates it whenever it is absent.
+      # Pin Gradle 8.7 explicitly: the runner's preinstalled Gradle 9.x breaks AGP 8.1.4.
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Generate Gradle wrapper from pinned Gradle
+        working-directory: android
         run: |
-          cd android
-          if [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.7
-          fi
+          gradle wrapper --gradle-version 8.7
           chmod +x gradlew
 
       - name: Build debug APK
