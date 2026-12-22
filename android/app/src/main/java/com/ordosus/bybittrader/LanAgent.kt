@@ -1,0 +1,173 @@
+package com.ordosus.bybittrader
+
+import android.content.Context
+import android.util.Log
+import org.json.JSONObject
+import java.io.File
+import java.net.ServerSocket
+import java.net.Socket
+
+/**
+ * Tiny LAN control agent — no external dependencies.
+ *
+ * Runs a raw ServerSocket on the phone's Wi-Fi IP, port 18501 (same port the
+ * PC-side supervisor/launcher uses to talk to the phone). The PC Telegram
+ * watcher (or any trusted LAN device) can POST commands:
+ *
+ *   POST http://<phone-ip>:18501/command
+ *   Header: X-Agent-Secret: <shared secret>
+ *   Body:   {"action": "ping" | "status" | "update_now" | "restart_engine"}
+ *
+ * The secret is compared against <filesDir>/agent_secret.txt (set via the
+ * in-app Settings screen). Requests without a matching secret get 403.
+ * Responses are JSON: {"ok": true, ...} or {"ok": false, "error": "..."}.
+ *
+ * Lives inside NotificationService (foreground service) so Android keeps it
+ * alive while the screen is off; started at boot via BootReceiver.
+ */
+class LanAgent(private val ctx: Context) {
+
+    companion object {
+        const val PORT = 18501
+        private const val TAG = "LanAgent"
+    }
+
+    @Volatile private var running = false
+    private var server: ServerSocket? = null
+    private var acceptThread: Thread? = null
+
+    fun start(updateManager: UpdateManager) {
+        if (running) return
+        running = true
+        val srv = try {
+            ServerSocket(PORT)
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot bind port $PORT: ${e.message}")
+            running = false
+            return
+        }
+        server = srv
+        val t = Thread({
+            while (running && !srv.isClosed) {
+                try {
+                    val socket = srv.accept()
+                    // Serve in its own short-lived thread; one connection at a time is plenty.
+                    Thread { handleConnection(socket, updateManager) }.apply {
+                        isDaemon = true
+                        name = "lan-agent-conn"
+                        start()
+                    }
+                } catch (_: Exception) { if (running) continue else break }
+            }
+        }, "lan-agent").apply { isDaemon = true; start() }
+        acceptThread = t
+    }
+
+    fun stop() {
+        running = false
+        try { server?.close() } catch (_: Exception) { }
+    }
+
+    private fun handleConnection(socket: Socket, updateManager: UpdateManager) {
+        socket.use { s ->
+            val reader = s.getReader()
+            val writer = s.writer()
+
+            // Read request line + headers (simple line protocol).
+            val headers = mutableMapOf<String, String>()
+            var firstLine = reader.readLine() ?: return
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                }
+            }
+
+            val method = firstLine.split(" ")[0]
+            val path = firstLine.split(" ")[1]
+            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+            val body = if (contentLength > 0) {
+                val buf = CharArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val n = reader.read(buf, read, contentLength - read)
+                    if (n < 0) break
+                    read += n
+                }
+                String(buf, 0, read)
+            } else ""
+
+            val response = if (method == "POST" && path == "/command") {
+                handleCommand(headers, body, updateManager)
+            } else {
+                """{"ok": false, "error": "method or path not allowed"}"""
+            }
+
+            writer.write("HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Content-Length: ${response.toByteArray(Charsets.UTF_8).size}\r\n" +
+                "Connection: close\r\n\r\n")
+            writer.write(response)
+            writer.flush()
+        }
+    }
+
+    private fun handleCommand(headers: Map<String, String>, body: String, updateManager: UpdateManager): String {
+        // --- secret check (constant-time-ish compare via MessageDigest) ---
+        val secretFile = File(ctx.filesDir, "agent_secret.txt")
+        if (!secretFile.exists()) return """{"ok": false, "error": "agent secret not configured"}"""
+        val expected = secretFile.readText().trim()
+        val given = headers["x-agent-secret"] ?: return """{"ok": false, "error": "missing X-Agent-Secret"}"""
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        if (!digest.digest(given.toByteArray()).contentEquals(digest.digest(expected.toByteArray()))) {
+            return """{"ok": false, "error": "bad agent secret"}"""
+        }
+
+        val action = try { JSONObject(body).optString("action") } catch (_: Exception) { "" }
+        return when (action) {
+            "ping" -> """{"ok": true, "action": "ping", "ts": ${System.currentTimeMillis()}}"""
+            "update_now" -> {
+                // Trigger immediate update check on a background thread; report acceptance.
+                Thread { updateManager.pollNow() }.apply { isDaemon = true; start() }
+                """{"ok": true, "action": "update_now", "message": "update check scheduled"}"""
+            }
+            "restart_engine" -> {
+                if (EngineController.isRunning(ctx)) {
+                    EngineController.stop(ctx)
+                }
+                EngineController.start(ctx)
+                """{"ok": true, "action": "restart_engine"}"""
+            }
+            "status" -> {
+                try {
+                    val client = BybitClient(ctx)
+                    val wallet = client.getWalletBalance()
+                    val positions = client.getPositions()
+                    val sb = StringBuilder()
+                    sb.append("""{"ok": true, "action": "status", "engine_running": ${EngineController.isRunning(ctx)}, "wallet": """)
+                    // total equity of the unified wallet:
+                    sb.append(JSONObject(wallet.toString()).let {
+                        // reuse wallet object as-is, nested
+                        JSONObject().put("total_equity", wallet.optString("totalEquity"))
+                    }.toString())
+                    sb.append(""", "positions": [""")
+                    positions.forEachIndexed { i, p ->
+                        if (i > 0) sb.append(",")
+                        sb.append(JSONObject().put("symbol", p.optString("symbol"))
+                            .put("side", p.optString("side"))
+                            .put("size", p.optString("size"))
+                            .put("entryPrice", p.optString("entryPrice"))
+                            .put("pnl", p.optString("unrealizedPnl"))).toString())
+                    }
+                    sb.append("]}")
+                    return sb.toString()
+                } catch (e: Exception) {
+                    return """{"ok": false, "action": "status", "error": "${e.message?.replace("\"", "'")}"}"""
+                }
+            }
+            else -> """{"ok": false, "action": "$action", "error": "unknown action"}"""
+        }
+    }
+}

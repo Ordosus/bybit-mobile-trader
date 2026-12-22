@@ -52,8 +52,9 @@ object EngineController {
         t.start()
     }
 
-    fun stop() {
+    fun stop(ctx: Context) {
         // The loop notices the flag and exits on its own next tick.
-        // Callers that hold a Context flip KEY_RUNNING; see NotificationService.
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_RUNNING, false).commit()
     }
 }

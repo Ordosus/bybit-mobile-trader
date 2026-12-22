@@ -10,3 +10,8 @@ android/.gradle/
 local.properties
 supervisor-lan/agent_secret.txt
 android/local.properties
+# never commit phone credentials/secrets (kept on-device only)
+bybit_credentials.json
+agent_secret.txt
+*.apk
+android/app/release/

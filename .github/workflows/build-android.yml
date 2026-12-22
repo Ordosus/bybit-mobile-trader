@@ -1,0 +1,68 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Gradle wrapper if missing
+        # The wrapper JAR cannot be committed from this PC (no Gradle/SDK here),
+        # so the runner regenerates it whenever it is absent.
+        run: |
+          cd android
+          if [ ! -f gradlew ]; then
+            gradle wrapper --gradle-version 8.7
+          fi
+          chmod +x gradlew
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug
+
+      - name: Read manifest version
+        id: manifest
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('update/manifest.json'))['components']['android_app']['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Compute SHA-256
+        id: sha
+        run: |
+          SHA=$(sha256sum android/app/build/outputs/apk/debug/app-debug.apk | cut -d' ' -f1)
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create release v<version> and attach APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.manifest.outputs.version }}"
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          # Create the tag if it does not exist yet, then create/update the release.
+          if ! git ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "$TAG"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" "$APK" \
+              --title "Release $TAG" \
+              --notes "Debug APK for Bybit Trader v${{ steps.manifest.outputs.version }} (sha256: ${{ steps.sha.outputs.sha256 }})"
+          else
+            gh release upload "$TAG" "$APK" --clobber
+          fi
+          # Echo the sha for pasting into update/manifest.json before publishing.
+          echo "Manifest sha256 to fill in: ${{ steps.sha.outputs.sha256 }}"

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Simple dark theme, no Material Components dependency needed. -->
+    <style name="AppTheme" parent="Theme.AppCompat">
+        <item name="android:colorBackground">#121212</item>
+        <item name="android:textColorPrimary">#EEEEEE</item>
+        <item name="colorAccent">#80CBC4</item>
+    </style>
+</resources>
