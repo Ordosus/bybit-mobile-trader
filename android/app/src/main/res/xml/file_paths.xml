@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Maps to Context.getFilesDir(); used to share the downloaded APK
+         with the system installer via ACTION_VIEW. -->
+    <files-path name="updates" path="updates/" />
+</paths>

@@ -8,3 +8,5 @@ __pycache__/
 android/app/build/
 android/.gradle/
 local.properties
+supervisor-lan/agent_secret.txt
+android/local.properties
