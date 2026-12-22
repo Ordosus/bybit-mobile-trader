@@ -70,12 +70,13 @@ class LanAgent(private val ctx: Context) {
 
     private fun handleConnection(socket: Socket, updateManager: UpdateManager) {
         socket.use { s ->
-            val reader = s.getReader()
-            val writer = s.writer()
+            // java.net.Socket exposes raw streams only — wrap them explicitly.
+            val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+            val out = s.getOutputStream()
 
             // Read request line + headers (simple line protocol).
             val headers = mutableMapOf<String, String>()
-            var firstLine = reader.readLine() ?: return
+            val firstLine = reader.readLine() ?: return
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
@@ -85,8 +86,9 @@ class LanAgent(private val ctx: Context) {
                 }
             }
 
-            val method = firstLine.split(" ")[0]
-            val path = firstLine.split(" ")[1]
+            val parts = firstLine.split(" ")
+            val method = parts.getOrElse(0) { "" }
+            val path = parts.getOrElse(1) { "" }
             val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
             val body = if (contentLength > 0) {
                 val buf = CharArray(contentLength)
@@ -105,12 +107,14 @@ class LanAgent(private val ctx: Context) {
                 """{"ok": false, "error": "method or path not allowed"}"""
             }
 
-            writer.write("HTTP/1.1 200 OK\r\n" +
+            val bodyBytes = response.toByteArray(Charsets.UTF_8)
+            val head = "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: application/json\r\n" +
-                "Content-Length: ${response.toByteArray(Charsets.UTF_8).size}\r\n" +
-                "Connection: close\r\n\r\n")
-            writer.write(response)
-            writer.flush()
+                "Content-Length: ${bodyBytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(head.toByteArray(Charsets.UTF_8))
+            out.write(bodyBytes)
+            out.flush()
         }
     }
 
