@@ -32,6 +32,7 @@ jobs:
           chmod +x gradlew
 
       - name: Build debug APK
+        working-directory: android
         run: ./gradlew assembleDebug
 
       - name: Read manifest version
