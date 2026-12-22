@@ -145,26 +145,31 @@ class LanAgent(private val ctx: Context) {
                     val client = BybitClient(ctx)
                     val wallet = client.getWalletBalance()
                     val positions = client.getPositions()
-                    val sb = StringBuilder()
-                    sb.append("""{"ok": true, "action": "status", "engine_running": ${EngineController.isRunning(ctx)}, "wallet": """)
-                    // total equity of the unified wallet:
-                    sb.append(JSONObject(wallet.toString()).let {
-                        // reuse wallet object as-is, nested
-                        JSONObject().put("total_equity", wallet.optString("totalEquity"))
-                    }.toString())
-                    sb.append(""", "positions": [""")
-                    positions.forEachIndexed { i, p ->
-                        if (i > 0) sb.append(",")
-                        sb.append(JSONObject().put("symbol", p.optString("symbol"))
+                    val out = JSONObject()
+                        .put("ok", true)
+                        .put("action", "status")
+                        .put("engine_running", EngineController.isRunning(ctx))
+                        .put("wallet", JSONObject()
+                            .put("total_equity", wallet.optString("totalEquity"))
+                            .put("available_balance", wallet.optString("availableBalance")))
+                    val arr = org.json.JSONArray()
+                    for (p in positions) {
+                        arr.put(JSONObject()
+                            .put("symbol", p.optString("symbol"))
                             .put("side", p.optString("side"))
                             .put("size", p.optString("size"))
-                            .put("entryPrice", p.optString("entryPrice"))
-                            .put("pnl", p.optString("unrealizedPnl"))).toString())
+                            .put("entry_price", p.optString("entryPrice"))
+                            .put("pnl", p.optString("unrealizedPnl")))
                     }
-                    sb.append("]}")
-                    return sb.toString()
+                    out.put("positions", arr)
+                    return out.toString()
                 } catch (e: Exception) {
-                    return """{"ok": false, "action": "status", "error": "${e.message?.replace("\"", "'")}"}"""
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "status")
+                        .put("error", msg)
+                        .toString()
                 }
             }
             else -> """{"ok": false, "action": "$action", "error": "unknown action"}"""

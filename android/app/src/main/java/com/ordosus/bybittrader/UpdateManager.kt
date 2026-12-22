@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
@@ -75,8 +76,8 @@ class UpdateManager(private val ctx: Context) {
         val uri: Uri = FileProvider.getUriForFile(ctx, "com.ordosus.bybittrader.fileprovider", apk)
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
-            addCategory(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            // NEW_TASK is a FLAG (int), not a category — must go through addFlags.
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, ctx.packageName)
         }
     }
@@ -102,7 +103,8 @@ class UpdateManager(private val ctx: Context) {
         val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
         conn.connectTimeout = 20_000
         conn.readTimeout = 120_000
-        conn.followRedirects = true
+        // HttpURLConnection follows redirects by default (no property assignment
+        // needed; followRedirects is an OkHttp-style name).
         val total = conn.inputStream.use { input ->
             outFile.outputStream().use { out ->
                 input.copyTo(out)
@@ -199,7 +201,7 @@ class UpdateManager(private val ctx: Context) {
             ctx, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val notification = androidx.core.app.NotificationCompat.Builder(ctx, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Update available — tap to install")
             .setContentText("Bybit Trader v$version is ready. Tap to install (Android requires one tap to confirm — it cannot self-install).")

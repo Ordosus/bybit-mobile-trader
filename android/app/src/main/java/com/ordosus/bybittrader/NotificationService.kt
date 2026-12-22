@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
+import androidx.core.app.NotificationCompat
 
 /**
  * Foreground service that keeps the LAN agent and the 15-minute update poll
@@ -32,14 +33,15 @@ class NotificationService : Service() {
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
 
-        updateManager = UpdateManager(applicationContext)
-        lanAgent = LanAgent(applicationContext).also { it.start(updateManager) }
+        val um = UpdateManager(applicationContext)
+        updateManager = um
+        lanAgent = LanAgent(applicationContext).also { it.start(um) }
 
         // Update polling loop: every 15 minutes.
         updateThread = Thread({
             while (!Thread.currentThread().isInterrupted) {
                 try {
-                    updateManager?.pollNow()
+                    um.pollNow()
                     Thread.sleep(UpdateManager.POLL_INTERVAL_MS)
                 } catch (_: InterruptedException) { break }
                 catch (_: Exception) {
@@ -68,7 +70,7 @@ class NotificationService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        return androidx.core.app.NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_more)
             .setContentTitle("Bybit Trader agent")
             .setContentText("LAN agent on port 18501 — update checks every 15 min")

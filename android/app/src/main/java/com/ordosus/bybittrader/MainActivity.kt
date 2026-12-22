@@ -46,10 +46,14 @@ class MainActivity : AppCompatActivity() {
     private val pollIntervalVisible = 60_000L
     private val pollIntervalHidden = 300_000L
 
+    // Simple visibility signal (Activity.isResumed doesn't exist in this API set);
+    // toggled from onResume/onPause on the main thread, read from the poll loop.
+    @Volatile private var screenVisible = true
+
     private val refreshRunnable = object : Runnable {
         override fun run() {
             refreshData()
-            val next = if (lifecycle.isResumed) pollIntervalVisible else pollIntervalHidden
+            val next = if (screenVisible) pollIntervalVisible else pollIntervalHidden
             handler.postDelayed(this, next)
         }
     }
@@ -96,6 +100,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        screenVisible = true
         handler.removeCallbacks(refreshRunnable)
         refreshData()
         handler.postDelayed(refreshRunnable, pollIntervalVisible) // first re-poll after 60 s
@@ -103,8 +108,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        // The loop keeps running; next tick will use the 300 s interval
-        // because lifecycle.isResumed is false.
+        screenVisible = false
+        // The loop keeps running; the next tick uses the 300 s interval.
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -166,7 +171,8 @@ class MainActivity : AppCompatActivity() {
                 // Positions list (built programmatically to avoid extra deps)
                 llPositions.removeAllViews()
                 if (err != null) {
-                    llPositions.addView(makeRow(error, "", "", "", ""))
+                    // err is a non-null local copy; smart-casts to String here.
+                    llPositions.addView(makeRow(err, "", "", "", ""))
                 } else if (wallet != null && positionsCopy.isEmpty()) {
                     llPositions.addView(makeRow(getString(R.string.no_positions), "", "", "", ""))
                 } else {
