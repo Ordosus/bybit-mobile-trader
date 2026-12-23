@@ -14,11 +14,15 @@ import javax.crypto.spec.SecretKeySpec
  * trading HTTP session against https://api.bybit.com, testnet=false):
  *
  *  - Base URL: https://api.bybit.com
- *  - Signed endpoints: POST/GET on /v5/... with headers
- *      X-bapi-timestamp : epoch millis at signing time
- *      X-bapi-apikey    : api_key
- *      X-bapi-signature : HMAC-SHA256(api_secret, timestamp + api_key + "&" + query + body)
- *    (hex lowercase; for GETs body is the empty string)
+ *  - Signed endpoints (sign type 2): GET/POST on /v5/... with headers
+ *      X-BAPI-TIMESTAMP   : epoch millis at signing time
+ *      X-BAPI-API-KEY     : api_key
+ *      X-BAPI-SIGN        : HMAC-SHA256(api_secret, timestamp + api_key
+ *                           + recv_window + query + body), hex lowercase.
+ *                           Query WITHOUT the leading "?"; body is the exact
+ *                           JSON string sent (empty string for GETs).
+ *      X-BAPI-SIGN-TYPE  : "2"
+ *      X-BAPI-RECV-WINDOW: "5000" (same value signed into the payload)
  *  - All responses: {"retCode":0,"result":{...}} — retCode != 0 means error.
  *
  * SECURITY: credentials are NEVER hardcoded. They are read at runtime from
@@ -55,37 +59,67 @@ class BybitClient(private val ctx: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    /** Performs a signed request. query may be null (GET) or "?a=b&...". */
+    /** Performs a signed request. query may be null (GET) or "?a=b&...".
+     *  Signature (sign type 2, verified against api.bybit.com 2026-12-23):
+     *  HMAC-SHA256(secret, timestamp + api_key + recv_window + query + body)
+     *  where query has NO leading "?" and body is the exact JSON string sent.
+     *  recv_window must also travel in the X-BAPI-RECV-WINDOW header. The old
+     *  formula (apiKey + "&" + query-with-"?" + body, no recv_window/SIGN-TYPE)
+     *  is rejected by Bybit with retCode 10004 on every signed call. */
     private fun request(method: String, path: String, query: String?, body: JSONObject?): JSONObject {
         val c = requireCreds()
         val ts = System.currentTimeMillis().toString()
         val q = query ?: ""
         val b = body?.toString() ?: ""
-        val signature = sign(ts, c.apiKey + "&" + q + b)
+        val signature = sign(ts, c.apiKey + RECV_WINDOW + q.removePrefix("?") + b)
 
-        val url = URL(BASE + path + q)
-        val conn = url.openConnection() as HttpURLConnection
-        conn.requestMethod = method
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 20_000
-        conn.setRequestProperty("X-bapi-timestamp", ts)
-        conn.setRequestProperty("X-bapi-apikey", c.apiKey)
-        conn.setRequestProperty("X-bapi-signature", signature)
-        conn.setRequestProperty("Content-Type", "application/json")
-        if (b.isNotEmpty()) conn.doOutput = true else conn.doInput = true
-        if (b.isNotEmpty()) conn.outputStream.use { it.write(b.toByteArray(Charsets.UTF_8)) }
+        val conn = try {
+            val url = URL(BASE + path + q)
+            (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 10_000
+                readTimeout = 20_000
+                setRequestProperty("X-BAPI-TIMESTAMP", ts)
+                setRequestProperty("X-BAPI-API-KEY", c.apiKey)
+                setRequestProperty("X-BAPI-SIGN", signature)
+                setRequestProperty("X-BAPI-SIGN-TYPE", "2")
+                setRequestProperty("X-BAPI-RECV-WINDOW", RECV_WINDOW)
+                setRequestProperty("Content-Type", "application/json")
+                if (b.isNotEmpty()) doOutput = true else doInput = true
+            }
+        } catch (e: Exception) {
+            throw BybitException("$method $path: connect failed: ${e.message}")
+        }
+        if (b.isNotEmpty()) {
+            try { conn.outputStream.use { it.write(b.toByteArray(Charsets.UTF_8)) } }
+            catch (e: Exception) { throw BybitException("$method $path: body write failed: ${e.message}") }
+        }
 
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.readBytes()?.let { String(it, Charsets.UTF_8) } ?: ""
-        conn.disconnect()
+        val code: Int
+        val text: String
+        try {
+            code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            text = stream?.readBytes()?.let { String(it, Charsets.UTF_8) } ?: ""
+        } catch (e: Exception) {
+            throw BybitException("$method $path: response read failed: ${e.message}")
+        } finally {
+            conn.disconnect()
+        }
 
-        val json = JSONObject(text)
+        if (text.isEmpty()) {
+            throw BybitException("$method $path: HTTP $code with EMPTY body " +
+                "(nothing to parse — check phone connectivity, clock or WAF)")
+        }
+        val json = try { JSONObject(text) } catch (e: Exception) {
+            throw BybitException("$method $path: HTTP $code non-JSON response: ${text.take(200)}")
+        }
         val retCode = json.optInt("retCode", -1)
         if (code !in 200..299 || retCode != 0) {
             throw BybitException("HTTP $code retCode $retCode: ${json.optString("retMsg")}")
         }
-        return json.getJSONObject("result")
+        val result = json.optJSONObject("result") ?: throw BybitException("HTTP $code: response has no result object")
+        return result
     }
 
     class BybitException(message: String) : Exception(message)
@@ -93,6 +127,7 @@ class BybitClient(private val ctx: Context) {
     companion object {
         const val BASE = "https://api.bybit.com"
         const val CATEGORY = "linear" // USDT perpetuals, same as the PC trader
+        const val RECV_WINDOW = "5000" // signed into the payload AND sent in X-BAPI-RECV-WINDOW
     }
 
     /** GET /v5/account/wallet-balance — unified account (as in bybit.py). */
@@ -102,10 +137,13 @@ class BybitClient(private val ctx: Context) {
         return if (list.length() > 0) list.getJSONObject(0) else JSONObject()
     }
 
-    /** GET /v5/position/list (linear). Optional symbol filter, e.g. "BTCUSDT". */
+    /** GET /v5/position/list (linear). Optional symbol filter, e.g. "BTCUSDT".
+     *  Without a symbol Bybit requires settleCoin (retCode 10001 otherwise),
+     *  so the no-symbol branch adds settleCoin=USDT — same as the PC trader. */
     fun getPositions(symbol: String? = null): List<JSONObject> {
         val q = StringBuilder("?category=$CATEGORY")
         if (symbol != null) q.append("&symbol=").append(symbol)
+        else q.append("&settleCoin=USDT")
         val r = request("GET", "/v5/position/list", q.toString(), null)
         val out = mutableListOf<JSONObject>()
         val list = r.getJSONArray("list")
