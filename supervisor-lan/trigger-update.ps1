@@ -48,6 +48,12 @@ $m.updated = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 # CI fills the sha256 for the new version itself; clear the stale one so a
 # phone check mid-build never verifies against the previous build's hash.
 $m.components.android_app.sha256 = ""
+# Bump the COMPONENT version too: CI tags the release from
+# components.android_app.version, and the phone's UpdateManager compares the
+# same field against its installed version. Bumping only the top-level
+# "version" left CI re-publishing under the old tag and the phone never
+# seeing an update (bug hit on the v6 bump, 2026-12-23).
+$m.components.android_app.version = $m.components.android_app.version + 1
 # Write WITHOUT BOM: the phone's org.json parser rejects a leading BOM.
 # (PS 5.1 `Set-Content -Encoding UTF8` adds one -- hence WriteAllText.)
 $json = ($m | ConvertTo-Json -Depth 10) + "`n"
