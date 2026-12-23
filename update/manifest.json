@@ -3,9 +3,24 @@
   "updated": "2026-12-23T03:25:00+02:00",
   "min_app_version": 1,
   "components": {
-    "android_app": { "version": 3, "artifact": "android/app-debug.apk", "sha256": "" },
-    "trader_engine": { "version": 1, "paths": ["src/bybit/", "src/telegram/"] },
-    "scripts": { "version": 1, "paths": ["scripts/"] }
+    "android_app": {
+      "version": 3,
+      "artifact": "android/app-debug.apk",
+      "sha256": "6e502dea6f36d8f8d92d5c8ba292a4038ac21e1cc8eee6329370bfcc3bee6de6"
+    },
+    "trader_engine": {
+      "version": 1,
+      "paths": [
+        "src/bybit/",
+        "src/telegram/"
+      ]
+    },
+    "scripts": {
+      "version": 1,
+      "paths": [
+        "scripts/"
+      ]
+    }
   },
   "notes": "Phone agent compares this manifest version against its installed version; on supervisor signal (LAN action \"update\") it downloads and installs listed components. sha256 is auto-filled by CI after each build ([skip ci] commit) — never edit manifests by hand on the phone side."
 }
