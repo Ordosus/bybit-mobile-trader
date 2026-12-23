@@ -14,11 +14,15 @@ import org.json.JSONObject
  *   Стоп: 42100
  *
  * Rules (mirroring scan_signals.py exactly):
- *  - strip "*" from the text first (markdown bold markers),
- *  - header regex (?i)([A-Z0-9]{1,12})\s*/\s*(USDT|USDC|USD|PERP)\*{0,2}\s*(LONG|SHORT)
- *    (the \*{0,2} is kept from the Python source even though "*" is already stripped),
- *  - fields: Вход (entry, free string), Усреднение (dca), Цели (targets), Стоп (stop);
- *    numeric fields: split on whitespace, ',' -> '.', parse as Double,
+ *  - strip asterisks from the text first (markdown bold markers),
+ *  - header (see HEADER_RE below): a symbol of 1-12 chars A-Z0-9, then a
+ *    slash, then the quote currency USDT, USDC, USD or PERP with at most
+ *    two trailing asterisks, then LONG or SHORT — case-insensitive.
+ *    (The KDoc cannot quote the regex verbatim: an asterisk directly before
+ *    a slash would terminate this comment.)
+ *  - fields: Вход (entry, free string), Усреднение (dca), Цели (targets),
+ *    Стоп (stop); numeric fields split on whitespace, commas become dots,
+ *    each token parsed as Double,
  *  - a message is a signal ONLY if at least one of dca/targets/stop parsed.
  *
  * Output JSONObject keys: pair, side, entry (only if present), dca/targets/stop
