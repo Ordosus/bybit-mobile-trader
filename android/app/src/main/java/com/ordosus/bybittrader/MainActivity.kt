@@ -19,11 +19,12 @@ import java.util.Locale
 /**
  * Stats dashboard (classic Views — no Compose).
  *
- * - Wallet balance, open positions (symbol, side, qty, entry, PnL),
- *   engine status, last-updated time.
+ * - Wallet balance, open positions (symbol, side, qty, entry, realized PnL,
+ *   unrealized PnL), engine status, last-updated time.
  * - Refresh button (immediate pull), Start/Stop engine button,
  *   hidden Settings entry (top-right menu) for credentials.
- * - Update banner appears when UpdateManager has a downloaded APK waiting.
+ * - Update banner appears when UpdateManager has a downloaded APK waiting
+ *   that is NOT yet installed (updatePending()).
  *
  * Background polling: a plain Handler loop on the main looper —
  * 60 s cadence while the screen is visible, 300 s while paused (battery).
@@ -158,7 +159,9 @@ class MainActivity : AppCompatActivity() {
                 if (s < 60) "${s}s" else if (s < 3600) "${s / 60}m" else "${s / 3600}h"
             } else "never"
             val tracked = positionsCopy.size
-            val pending = updater.pendingApk() != null
+            // updatePending() (not a bare pendingApk() check) — it ignores
+            // already-installed / legacy records, so the banner can't stick.
+            val pending = updater.updatePending()
             val ts = tsFormat.format(Date())
 
             runOnUiThread {
@@ -168,7 +171,10 @@ class MainActivity : AppCompatActivity() {
                     tvBalance.text = getString(R.string.error_prefix, err)
                 } else if (wallet != null) {
                     val eq = wallet.optString("totalEquity", "?")
-                    val avail = wallet.optString("availableBalance", "?")
+                    // Bybit's field is totalAvailableBalance — "availableBalance"
+                    // doesn't exist in the wallet-balance response and rendered
+                    // as "?".
+                    val avail = wallet.optString("totalAvailableBalance", "?")
                     tvBalance.text = getString(R.string.balance_fmt, eq, avail)
                 }
 
@@ -184,21 +190,31 @@ class MainActivity : AppCompatActivity() {
                 llPositions.removeAllViews()
                 if (err != null) {
                     // err is a non-null local copy; smart-casts to String here.
-                    llPositions.addView(makeRow(err, "", "", "", ""))
+                    llPositions.addView(makeRow(err, "", "", "", "", ""))
                 } else if (wallet != null && positionsCopy.isEmpty()) {
-                    llPositions.addView(makeRow(getString(R.string.no_positions), "", "", "", ""))
+                    llPositions.addView(makeRow(getString(R.string.no_positions), "", "", "", "", ""))
                 } else {
-                    llPositions.addView(makeRow(getString(R.string.pos_header), "Side", "Qty", "Entry", "PnL"))
+                    // Header = one cell per column, joined with the same
+                    // separator as the data rows. The old code appended
+                    // "Side | Qty | Entry | PnL" to the pos_header string,
+                    // which ALREADY contained those words -> doubled legend.
+                    llPositions.addView(makeRow("Symbol", "Side", "Qty", "Entry", "Realized", "Unrealized"))
                     for (p in positionsCopy) {
-                        val pnl = p.optString("unrealizedPnl", "0")
-                        val color = if (pnl.toDoubleOrNull()?.let { it < 0 } == true)
+                        // Bybit V5 field names are British-spelled and differ
+                        // from the obvious guesses: avgPrice (not entryPrice),
+                        // unrealisedPnl / cumRealisedPnl (not ...ized...).
+                        // The old reads all missed -> "?" entry and 0 PnL.
+                        val realized = p.optString("cumRealisedPnl", "0")
+                        val unrealized = p.optString("unrealisedPnl", "0")
+                        val color = if (unrealized.toDoubleOrNull()?.let { it < 0 } == true)
                             0xFFE57373.toInt() else 0xFF81C784.toInt()
                         llPositions.addView(makeRow(
                             p.optString("symbol", "?"),
                             p.optString("side", "?"),
                             p.optString("size", "?"),
-                            p.optString("entryPrice", "?"),
-                            pnl))
+                            p.optString("avgPrice", "?"),
+                            realized,
+                            unrealized))
                         val last = llPositions.getChildAt(llPositions.childCount - 1)
                         if (last is TextView) last.setTextColor(color)
                     }

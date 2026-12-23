@@ -3,6 +3,19 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// Release version is driven by update/manifest.json (components.android_app.version),
+// which trigger-update.ps1 bumps before each CI build. The APK's versionCode MUST
+// track it: UpdateManager compares the RUNNING app's versionCode against the
+// manifest to decide "update available" — a constant versionCode 1 made that
+// comparison impossible and left the update banner stuck on an already-installed
+// version. Falls back to 1 if the manifest can't be read (local dev builds).
+def manifestVersion = 1
+def manifestFile = file("../../update/manifest.json")
+if (manifestFile.exists()) {
+    def m = manifestFile.text =~ /"android_app"\s*:\s*\{[^}]*?"version"\s*:\s*(\d+)/
+    if (m.find()) manifestVersion = m.group(1) as Integer
+}
+
 android {
     namespace 'com.ordosus.bybittrader'
     compileSdk 34
@@ -11,8 +24,8 @@ android {
         applicationId "com.ordosus.bybittrader"
         minSdk 26 // Bumped 24 -> 26: tdlib-android requires minSdk >= 26 (target device is Android 10 / API 29)
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode manifestVersion
+        versionName "$manifestVersion.0"
     }
 
     signingConfigs {

@@ -21,8 +21,11 @@ import java.security.MessageDigest
  *   Refresh button. No autonomous polling (user decision 2026-12-23:
  *   updates are supervisor-dependent). The repo is public, so anonymous
  *   manifest/release checks from the phone work without a token.
- * - Compares manifest components.android_app.version against the installed
- *   version stored in SharedPreferences ("update" prefs, key "app_version").
+ * - Compares manifest components.android_app.version against the RUNNING
+ *   APK's versionCode (build.gradle derives versionCode from that same
+ *   manifest field). The old pref counter ("app_version") could go stale
+ *   and stuck the update banner on an already-installed version; the
+ *   versionCode is the ground truth and stale pending records are cleared.
  * - When a newer version exists:
  *     (a) android_app component — resolves the GitHub release tagged v<version>,
  *         finds the asset named after manifest artifact ("android/app-debug.apk"
@@ -42,8 +45,8 @@ class UpdateManager(private val ctx: Context) {
             "https://raw.githubusercontent.com/Ordosus/bybit-mobile-trader/main/update/manifest.json"
         const val REPO_API = "https://api.github.com/repos/Ordosus/bybit-mobile-trader"
         private const val PREFS = "update"
-        private const val KEY_APP_VERSION = "app_version"
         private const val KEY_PENDING_APK = "pending_apk_path"
+        private const val KEY_PENDING_VERSION = "pending_apk_version"
         private const val CHANNEL_ID = "update_channel"
         private const val NOTIF_ID = 1001
     }
@@ -56,9 +59,14 @@ class UpdateManager(private val ctx: Context) {
             val manifest = fetchJson(MANIFEST_URL)
             val version = manifest.optJSONObject("components")
                 ?.optJSONObject("android_app")?.optInt("version", 0) ?: 0
-            val installed = prefs.getInt(KEY_APP_VERSION, 0)
+            val installed = installedVersionCode()
             if (version > installed) {
                 fetchAndroidApp(manifest, version)
+            } else {
+                // Up to date (or the manifest rolled back): drop any leftover
+                // pending record so the banner can never stick on an
+                // already-installed version.
+                clearPending()
             }
             // Engine source refresh (cheap, informational):
             val engine = manifest.optJSONObject("components")?.optJSONObject("trader_engine")
@@ -71,6 +79,29 @@ class UpdateManager(private val ctx: Context) {
         val p = prefs.getString(KEY_PENDING_APK, null) ?: return null
         val f = File(p)
         return if (f.exists()) f else null
+    }
+
+    /** The RUNNING app's versionCode — ground truth for update comparison. */
+    private fun installedVersionCode(): Int = try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionCode.toInt()
+    } catch (_: Exception) { 0 }
+
+    /** Banner gate: a downloaded update APK that is NEWER than the installed
+     *  app. Self-clears records whose file vanished or that are already
+     *  installed. Legacy records (downloaded before versionCode tracking
+     *  existed, so no version stored) are never trusted here — pollNow()
+     *  clears them once the manifest says we're up to date. */
+    fun updatePending(): Boolean {
+        val path = prefs.getString(KEY_PENDING_APK, null) ?: return false
+        val pendingVersion = prefs.getInt(KEY_PENDING_VERSION, 0)
+        if (pendingVersion <= 0) return false
+        val f = File(path)
+        val installed = installedVersionCode()
+        if (!f.exists() || installed >= pendingVersion) {
+            clearPending()
+            return false
+        }
+        return true
     }
 
     /** Intent that opens the system installer for the pending APK (user confirms). */
@@ -86,7 +117,7 @@ class UpdateManager(private val ctx: Context) {
     }
 
     fun clearPending() {
-        prefs.edit().remove(KEY_PENDING_APK).commit()
+        prefs.edit().remove(KEY_PENDING_APK).remove(KEY_PENDING_VERSION).commit()
     }
 
     // ---------------------------------------------------------------- helpers
@@ -167,12 +198,12 @@ class UpdateManager(private val ctx: Context) {
             }
         }
 
-        // Record this version as handled so later supervisor signals don't
-        // re-download the same APK (the install itself is user-tapped and
-        // cannot be observed directly; the manifest comparison is the guard).
+        // Record the pending APK together with its version: updatePending()
+        // compares it against the RUNNING app's versionCode, which is what
+        // keeps the banner from sticking after the update is installed.
         prefs.edit()
             .putString(KEY_PENDING_APK, target.absolutePath)
-            .putInt(KEY_APP_VERSION, version)
+            .putInt(KEY_PENDING_VERSION, version)
             .commit()
         postUpdateNotification(version, target.name)
     }
