@@ -55,7 +55,11 @@ class BybitClient(private val ctx: Context) {
     private fun sign(timestamp: String, payload: String): String {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(requireCreds().apiSecret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-        val bytes = mac.doFinal(payload.toByteArray(Charsets.UTF_8))
+        // The HMAC input MUST start with the timestamp: Bybit signs
+        // timestamp + api_key + recv_window + query + body. An earlier build
+        // hashed only the payload (timestamp accepted but unused) and Bybit
+        // answered retCode 10004 with origin_string starting at the timestamp.
+        val bytes = mac.doFinal((timestamp + payload).toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
