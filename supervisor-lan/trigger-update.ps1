@@ -19,12 +19,16 @@
 # CI-wait polling (avoids GitHub's anonymous rate limit).
 param(
     [Parameter(Mandatory = $true)] [string]$PhoneIp,
-    [string]$RepoDir = (Join-Path $PSScriptRoot ".."),
-    [string]$SendCmd = (Join-Path $PSScriptRoot "send-command.ps1"),
+    [string]$RepoDir,
+    [string]$SendCmd,
     [int]$CiTimeoutMinutes = 25
 )
 
 $ErrorActionPreference = "Stop"
+# PS 5.1 quirk: $PSScriptRoot is empty inside param() defaults when the script
+# is launched via powershell.exe -File — resolve it in the body instead.
+if (-not $RepoDir) { $RepoDir = Join-Path $PSScriptRoot ".." }
+if (-not $SendCmd) { $SendCmd = Join-Path $PSScriptRoot "send-command.ps1" }
 $repo = "Ordosus/bybit-mobile-trader"
 
 # --- GitHub token (optional; used only for CI-wait polling) ---

@@ -7,10 +7,13 @@ param(
     [Parameter(Mandatory = $true)]  [string]$PhoneIp,
     [string]$Action = "status",
     [int]$Port = 18501,
-    [string]$SecretFile = (Join-Path $PSScriptRoot "agent_secret.txt")
+    [string]$SecretFile
 )
 
 $ErrorActionPreference = "Stop"
+# PS 5.1 quirk: $PSScriptRoot is empty inside param() defaults when the script
+# is launched via powershell.exe -File — resolve it in the body instead.
+if (-not $SecretFile) { $SecretFile = Join-Path $PSScriptRoot "agent_secret.txt" }
 if (-not (Test-Path $SecretFile)) { throw "Secret file not found: $SecretFile (generate on both ends; never commit it)" }
 $secret = (Get-Content $SecretFile -Raw).Trim()
 
