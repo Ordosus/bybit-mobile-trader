@@ -152,7 +152,8 @@ class BybitClient(private val ctx: Context) {
         orderType: String,   // "Market" | "Limit"
         qty: String,
         price: String? = null,
-        reduceOnly: Boolean = false
+        reduceOnly: Boolean = false,
+        timeInForce: String? = null // e.g. "GTC" (used by the pre-placed DCA add)
     ): JSONObject {
         val body = JSONObject()
         body.put("category", CATEGORY)
@@ -162,6 +163,7 @@ class BybitClient(private val ctx: Context) {
         body.put("qty", qty)
         if (orderType == "Limit" && price != null) body.put("price", price)
         if (reduceOnly) body.put("reduceOnly", true)
+        if (timeInForce != null) body.put("timeInForce", timeInForce)
         return request("POST", "/v5/order/create", null, body)
     }
 
@@ -172,5 +174,43 @@ class BybitClient(private val ctx: Context) {
         body.put("symbol", symbol)
         body.put("orderId", orderId)
         return request("POST", "/v5/order/cancel", null, body)
+    }
+
+    /** GET /v5/market/instruments-info — instrument metadata for a linear
+     *  symbol: priceFilter.tickSize, lotSizeFilter.qtyStep (the Python
+     *  trader snaps every price/qty through these). */
+    fun getInstruments(symbol: String): JSONObject {
+        val r = request("GET", "/v5/market/instruments-info",
+            "?category=$CATEGORY&symbol=$symbol", null)
+        val list = r.getJSONArray("list")
+        if (list.length() > 0) return list.getJSONObject(0)
+        throw BybitException("no instrument info for $symbol")
+    }
+
+    /** GET /v5/order/realtime — OPEN orders for a symbol (used by the engine
+     *  to detect DCA fills, re-arm lost DCA orders and cancel stale rungs).
+     *  When orderId is given, only that order is returned. */
+    fun getOrders(symbol: String, orderId: String? = null): List<JSONObject> {
+        val r = request("GET", "/v5/order/realtime",
+            "?category=$CATEGORY&symbol=$symbol", null)
+        val list = r.getJSONArray("list")
+        val out = mutableListOf<JSONObject>()
+        for (i in 0 until list.length()) {
+            val o = list.getJSONObject(i)
+            if (orderId == null || o.optString("orderId") == orderId) out.add(o)
+        }
+        return out
+    }
+
+    /** POST /v5/position/switch-leverage — best-effort only: agent permissions
+     *  reject every value on this account (ErrCode 10001), exactly as the PC
+     *  trader observes; the engine sizes around the failure. */
+    fun setLeverage(symbol: String, leverage: String): JSONObject {
+        val body = JSONObject()
+        body.put("category", CATEGORY)
+        body.put("symbol", symbol)
+        body.put("leverage", leverage)
+        body.put("positionIdx", 0)
+        return request("POST", "/v5/position/switch-leverage", null, body)
     }
 }

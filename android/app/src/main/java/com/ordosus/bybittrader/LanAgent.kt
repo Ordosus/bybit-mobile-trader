@@ -16,7 +16,13 @@ import java.net.Socket
  *
  *   POST http://<phone-ip>:18501/command
  *   Header: X-Agent-Secret: <shared secret>
- *   Body:   {"action": "ping" | "status" | "update_now" | "restart_engine"}
+ *   Body:   {"action": "ping" | "status" | "update_now" | "restart_engine" |
+ *            "start_engine" | "stop_engine" | "engine_status" | "signal"}
+ *
+ * "signal" carries {"action":"signal","signal":{...parsed signal...}} or
+ * {"action":"signal","text":"<raw channel post>"}; the engine queues it and
+ * processes it on its next 15-s tick (Telegram/Telethon cannot run natively
+ * on Android, so the PC watcher forwards signals over this socket).
  *
  * The secret is compared against <filesDir>/agent_secret.txt (set via the
  * in-app Settings screen). Requests without a matching secret get 403.
@@ -143,6 +149,69 @@ class LanAgent(private val ctx: Context) {
                 }
                 EngineController.start(ctx)
                 """{"ok": true, "action": "restart_engine"}"""
+            }
+            "start_engine" -> {
+                EngineController.start(ctx)
+                """{"ok": true, "action": "start_engine", "running": true}"""
+            }
+            "stop_engine" -> {
+                EngineController.stop(ctx)
+                """{"ok": true, "action": "stop_engine", "running": false}"""
+            }
+            "engine_status" -> {
+                // Engine liveness + wallet + open positions summary (no trading
+                // actions triggered here — read-only).
+                try {
+                    val client = BybitClient(ctx)
+                    val wallet = client.getWalletBalance()
+                    val positions = client.getPositions()
+                    val out = JSONObject()
+                        .put("ok", true)
+                        .put("action", "engine_status")
+                        .put("engine", EngineController.statusJson(ctx))
+                        .put("wallet", JSONObject()
+                            .put("total_equity", wallet.optString("totalEquity"))
+                            .put("available_balance", wallet.optString("availableBalance")))
+                    val arr = org.json.JSONArray()
+                    for (p in positions) {
+                        arr.put(JSONObject()
+                            .put("symbol", p.optString("symbol"))
+                            .put("side", p.optString("side"))
+                            .put("size", p.optString("size"))
+                            .put("entry_price", p.optString("entryPrice"))
+                            .put("pnl", p.optString("unrealizedPnl")))
+                    }
+                    out.put("positions", arr)
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "engine_status")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "signal" -> {
+                // The PC watcher POSTs parsed signals (or raw update-post
+                // text) here; the engine ingests them on its next 15-s tick.
+                // Non-blocking: returns as soon as the record is queued.
+                try {
+                    val rec = JSONObject(body)
+                    EngineController.engine(ctx).ingestSignal(rec)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("action", "signal")
+                        .put("message", "signal queued")
+                        .toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    JSONObject()
+                        .put("ok", false)
+                        .put("action", "signal")
+                        .put("error", msg)
+                        .toString()
+                }
             }
             "status" -> {
                 try {

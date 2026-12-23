@@ -1,0 +1,367 @@
+package com.ordosus.bybittrader
+
+import android.content.Context
+import android.util.Log
+import io.github.tdlibandroid.ktx.TdClient
+import io.github.tdlibandroid.ktx.TdException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import org.drinkless.tdlib.TdApi
+import org.json.JSONObject
+import java.io.File
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Standalone Telegram signal watcher for the phone side — the mobile twin of
+ * src/telegram/scan_signals.py, built on prebuilt TDLib (tdlib-android 0.1.6).
+ *
+ * - Watches Telegram channel [CHANNEL_ID] for trade-signal posts.
+ * - Logs every channel message to <filesDir>/channel_log.jsonl (like the PC watcher).
+ * - Emits parsed signals via [onSignal] — the parent wires this to TradingEngine.
+ *   This class deliberately knows NOTHING about the trading engine.
+ * - Baseline protection: on first Ready with no stored state, the newest existing
+ *   message id is stored in <filesDir>/telegram_state.json {"last_id": N} so
+ *   historical posts are never traded on (same as the PC watcher's --init).
+ * - Battery-safe: pure Flow collection + suspend sends, no polling, no timers.
+ *
+ * TDLib auth flow (verified against the actual org.drinkless.tdlib.TdApi in
+ * io.github.tdlib-android:core:0.1.6 — this schema uses the older auth names):
+ *   AuthorizationStateWaitPhoneNumber -> send SetAuthenticationPhoneNumber
+ *   AuthorizationStateWaitCode        -> user submits code -> CheckAuthenticationCode
+ *   AuthorizationStateWaitPassword    -> 2FA -> CheckAuthenticationPassword
+ *   AuthorizationStateReady           -> subscribe to channel updates
+ */
+class TelegramWatcher(private val ctx: Context) {
+
+    /** UI-visible authorization state. */
+    enum class AuthState {
+        NOT_STARTED, AWAITING_PHONE, AWAITING_CODE, AWAITING_PASSWORD, READY, CLOSED, ERROR
+    }
+
+    /** Signal callback — parent wires this to TradingEngine. Never reference the engine here. */
+    var onSignal: ((JSONObject) -> Unit)? = null
+
+    /** Raw text of NON-signal channel posts (update / close / take / ad posts).
+     *  The engine classifies these itself (handleUpdateText), mirroring the PC
+     *  trader which consumes every channel record, not just signals. */
+    var onText: ((String, Long) -> Unit)? = null
+
+    @Volatile
+    var authState: AuthState = AuthState.NOT_STARTED
+        private set
+
+    /** Last error text, surfaced to the UI (connection problems, flood waits, etc.). */
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    val isRunning: Boolean get() = running.get()
+
+    private val running = AtomicBoolean(false)
+    private var scope: CoroutineScope? = null
+    private var client: TdClient? = null
+
+    /** Newest processed message id; kept in sync with telegram_state.json. */
+    @Volatile
+    private var lastId: Long = 0L
+
+    companion object {
+        // Standard official demo credentials — NOT secrets (same values as the PC-side login.py).
+        const val API_ID = 2040
+        const val API_HASH = "b18441a1ff607e10a989891a5462e627"
+
+        /** The watched signals channel (same id as scan_signals.py CHANNEL_ID). */
+        const val CHANNEL_ID = 1633253042L
+
+        /** Pre-filled phone number for the auth screen. */
+        const val DEFAULT_PHONE = "+380916043618"
+
+        private const val TAG = "TelegramWatcher"
+
+        /** Shared instance so the watcher (and its TDLib DB) is never duplicated. */
+        @Volatile
+        private var instance: TelegramWatcher? = null
+
+        fun get(context: Context): TelegramWatcher = instance ?: synchronized(this) {
+            instance ?: TelegramWatcher(context.applicationContext).also { instance = it }
+        }
+
+        @Volatile
+        private var nativeLoaded = false
+
+        /** System.loadLibrary("tdjni") — guarded so it happens at most once per process. */
+        private fun loadNativeOnce() {
+            synchronized(this) {
+                if (!nativeLoaded) {
+                    System.loadLibrary("tdjni")
+                    nativeLoaded = true
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    /**
+     * Create the TDLib client and start collecting updates. Idempotent.
+     * Auth starts at the first UpdateAuthorizationState (WaitPhoneNumber), where
+     * the default phone number is submitted automatically.
+     */
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        loadNativeOnce()
+
+        val tdDir = File(ctx.filesDir, "tdlib").apply { mkdirs() }
+        val c = TdClient(
+            filesDir = tdDir.absolutePath,
+            apiId = API_ID,
+            apiHash = API_HASH
+        )
+        client = c
+        c.init()
+
+        lastId = readLastId()
+        authState = AuthState.NOT_STARTED
+        lastError = null
+
+        val s = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        scope = s
+        s.launch {
+            try {
+                collectUpdates()
+            } catch (e: Exception) {
+                if (e is java.util.concurrent.CancellationException) throw e
+                lastError = "Update stream error: ${e.message}"
+                authState = AuthState.ERROR
+                Log.e(TAG, "updates collection failed", e)
+            }
+        }
+        // Surface background TDLib errors (async init / server issues) to the UI.
+        s.launch {
+            try {
+                c.errors.collect { t ->
+                    lastError = t.message ?: "TDLib error"
+                    Log.w(TAG, "TDLib background error", t)
+                }
+            } catch (_: Exception) { }
+        }
+    }
+
+    /** Stop everything: cancel coroutines, close the TDLib client, reset state. */
+    fun stop() {
+        if (!running.compareAndSet(true, false)) return
+        try {
+            scope?.cancel()
+            client?.close()
+        } catch (_: Exception) { }
+        client = null
+        scope = null
+        authState = AuthState.NOT_STARTED
+    }
+
+    // ---------------------------------------------------------------- user input
+
+    /**
+     * Submit (or resubmit) the phone number. Valid in AWAITING_PHONE and
+     * AWAITING_CODE per the TdApi docs for SetAuthenticationPhoneNumber.
+     */
+    fun submitPhoneNumber(phone: String) {
+        val c = client ?: return
+        launchSend(c) {
+            val fn = TdApi.SetAuthenticationPhoneNumber(phone, null)
+            c.send(fn)
+        }
+    }
+
+    /** Submit the login code (state must be AWAITING_CODE). */
+    fun submitCode(code: String) {
+        val c = client ?: return
+        if (authState != AuthState.AWAITING_CODE) {
+            lastError = "Not waiting for a code (state: $authState)"
+            return
+        }
+        launchSend(c) {
+            c.send(TdApi.CheckAuthenticationCode(code))
+        }
+    }
+
+    /** Submit the 2FA password (state must be AWAITING_PASSWORD). */
+    fun submitPassword(password: String) {
+        val c = client ?: return
+        if (authState != AuthState.AWAITING_PASSWORD) {
+            lastError = "Not waiting for a password (state: $authState)"
+            return
+        }
+        launchSend(c) {
+            c.send(TdApi.CheckAuthenticationPassword(password))
+        }
+    }
+
+    // ---------------------------------------------------------------- internals
+
+    private fun launchSend(c: TdClient, block: suspend () -> Unit) {
+        val s = scope ?: return
+        s.launch {
+            try {
+                block()
+                lastError = null
+            } catch (e: TdException) {
+                // e.g. FLOOD_WAIT_x, PHONE_CODE_INVALID, 401 unauthorized.
+                lastError = "TDLib error ${e.code}: ${e.message}"
+                Log.w(TAG, "send failed", e)
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = "Send failed: ${e.message}"
+                Log.e(TAG, "send failed", e)
+            }
+        }
+    }
+
+    private suspend fun collectUpdates() {
+        val c = client ?: return
+        c.updates.collect { update ->
+            when (update) {
+                is TdApi.UpdateAuthorizationState -> handleAuthState(c, update.authorizationState)
+                is TdApi.UpdateNewMessage -> handleNewMessage(update.message)
+            }
+        }
+    }
+
+    private suspend fun handleAuthState(c: TdClient, state: TdApi.AuthorizationState) {
+        when (state) {
+            is TdApi.AuthorizationStateWaitPhoneNumber -> {
+                authState = AuthState.AWAITING_PHONE
+                // Kick off phone auth automatically with the default number;
+                // the UI can resubmit a different one via submitPhoneNumber().
+                launchSend(c) { c.send(TdApi.SetAuthenticationPhoneNumber(DEFAULT_PHONE, null)) }
+            }
+            is TdApi.AuthorizationStateWaitCode -> {
+                authState = AuthState.AWAITING_CODE
+            }
+            is TdApi.AuthorizationStateWaitPassword -> {
+                // 2FA: surface "password needed" to the UI.
+                authState = AuthState.AWAITING_PASSWORD
+                lastError = null
+            }
+            is TdApi.AuthorizationStateReady -> {
+                authState = AuthState.READY
+                ensureBaseline(c)
+            }
+            is TdApi.AuthorizationStateClosing,
+            is TdApi.AuthorizationStateClosed,
+            is TdApi.AuthorizationStateLoggingOut -> {
+                authState = AuthState.CLOSED
+            }
+            else -> {
+                // Registration / email / other-device-confirmation etc. are not
+                // part of this watcher's flow; leave state as-is but stay honest.
+                Log.i(TAG, "Unhandled auth state: ${state.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * First transition to Ready with no stored baseline: fetch recent channel
+     * history and store the newest message id, so historical posts are never
+     * traded on. Mirrors scan_signals.py --init.
+     */
+    private suspend fun ensureBaseline(c: TdClient) {
+        val stateFile = File(ctx.filesDir, "telegram_state.json")
+        if (stateFile.exists()) return // baseline already stored in a previous run
+        try {
+            val result = c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 100, false))
+            val msgs = result.messages
+            if (msgs != null && msgs.isNotEmpty()) {
+                val newest = msgs.maxOf { it.id }
+                lastId = newest
+                writeState(lastId)
+                Log.i(TAG, "Baseline set to msg_id=$newest")
+            } else {
+                // Channel empty/unreachable: nothing to baseline, start from 0.
+                lastId = 0L
+            }
+        } catch (e: TdException) {
+            Log.w(TAG, "baseline fetch failed", e)
+        }
+    }
+
+    /**
+     * Every message in the watched channel is appended to channel_log.jsonl
+     * ({"msg_id","date","text"}), then run through SignalParser; a signal newer
+     * than the stored baseline is handed to [onSignal].
+     */
+    private fun handleNewMessage(message: TdApi.Message) {
+        if (message.chatId != CHANNEL_ID) return
+
+        val text = (message.content as? TdApi.MessageText)?.text?.text ?: ""
+        val dateIso = Instant.ofEpochSecond(message.date.toLong()).toString()
+
+        // Raw log line — same shape as the PC watcher's channel_log.jsonl.
+        val line = JSONObject()
+            .put("msg_id", message.id)
+            .put("date", dateIso)
+            .put("text", text)
+            .toString()
+        try {
+            File(ctx.filesDir, "channel_log.jsonl").appendText(line + "\n")
+        } catch (e: Exception) {
+            Log.e(TAG, "channel_log append failed", e)
+        }
+
+        val sig = SignalParser.parse(text, message.id, dateIso)
+
+        // Only process messages newer than the baseline (historical posts stay out).
+        if (message.id > lastId) {
+            lastId = message.id
+            writeState(lastId)
+            if (sig != null) {
+                try {
+                    onSignal?.invoke(sig)
+                } catch (e: Exception) {
+                    Log.e(TAG, "onSignal callback failed", e)
+                }
+            } else {
+                // Non-signal post: hand the raw text to the engine's
+                // update-post handler (CLOSE / TAKE / stop updates / ads).
+                try {
+                    onText?.invoke(text, message.id)
+                } catch (e: Exception) {
+                    Log.e(TAG, "onText callback failed", e)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- state file
+
+    private fun readLastId(): Long {
+        val f = File(ctx.filesDir, "telegram_state.json")
+        if (!f.exists()) return 0L
+        return try {
+            JSONObject(f.readText()).optLong("last_id", 0L)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    /** Atomic write: temp file + rename, so a crash never leaves a half-written state. */
+    private fun writeState(id: Long) {
+        val tmp = File(ctx.filesDir, "telegram_state.json.tmp")
+        val dst = File(ctx.filesDir, "telegram_state.json")
+        try {
+            tmp.writeText(JSONObject().put("last_id", id).toString())
+            if (dst.exists()) dst.delete()
+            if (!tmp.renameTo(dst)) {
+                // renameTo can fail across weird filesystem states; fallback copy.
+                dst.writeText(tmp.readText())
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "state write failed", e)
+        }
+    }
+}

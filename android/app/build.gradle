@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId "com.ordosus.bybittrader"
-        minSdk 24 // Tecno Spark 5 Pro runs Android 10; minSdk 24 covers it
+        minSdk 26 // Bumped 24 -> 26: tdlib-android requires minSdk >= 26 (target device is Android 10 / API 29)
         targetSdk 34
         versionCode 1
         versionName "1.0"
@@ -34,6 +34,9 @@ android {
 dependencies {
     implementation 'androidx.core:core-ktx:1.13.1' // FileProvider, ContextCompat
     implementation 'androidx.appcompat:appcompat:1.7.0'
-    // NOTE: deliberately NO other external deps.
-    // JSON: built-in org.json. Background work: java.lang.Thread + Handler.
+    // TDLib: prebuilt native Telegram engine + Coroutines/Flow wrapper (approved by user).
+    // ktx pulls kotlinx-coroutines transitively (approved).
+    implementation("io.github.tdlib-android:core:0.1.6")
+    implementation("io.github.tdlib-android:ktx:0.1.6")
+    // Everything else stays built-in: JSON = org.json.
 }

@@ -27,6 +27,12 @@
             android:name=".SettingsActivity"
             android:exported="false" />
 
+        <!-- Telegram login screen — launched from inside the app (menu wired by parent),
+             same pattern as SettingsActivity. -->
+        <activity
+            android:name=".TelegramAuthActivity"
+            android:exported="false" />
+
         <service
             android:name=".NotificationService"
             android:exported="false"

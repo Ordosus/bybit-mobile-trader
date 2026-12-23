@@ -1,0 +1,807 @@
+package com.ordosus.bybittrader
+
+import android.content.Context
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.round
+
+/**
+ * Full Kotlin port of the PC trading engine `src/bybit/auto_trader.py`.
+ *
+ * Every user-approved trading rule is mirrored line-for-line:
+ *  - sizing: notional = 20% of wallet balance (x LEVERAGE when the API accepts
+ *    set-leverage, which it never does on this account), floor 5 USDT, qty in
+ *    token units rounded UP to the lot step, min 1 token;
+ *  - price cap: signals whose token price > 100 USDT are skipped;
+ *  - new positions: market entry -> DCA add pre-placed as GTC Limit at the
+ *    Усреднение level (100% of initial size, NOT reduce-only, orderId tracked)
+ *    -> TP ladder rungs at all targets (lot-step aligned, last rung at the
+ *    farthest target) -> trading-stop carrying SL + TP backstop at the farthest
+ *    target;
+ *  - 15-s manage loop: DCA limit armed/re-arm + market-watch fallback, size
+ *    mismatch resync (avg_px from exchange), fee-adjusted break-even
+ *    (FEE_BUFFER 0.003 on the favorable side), TAKE 25% lot-aligned cut,
+ *    CLOSE handling, and the CLOSE/TAKE/AD word-stem classification exactly
+ *    as the Python (substring stems cover Russian inflections).
+ *
+ * Signals arrive from the PC watcher over the LAN agent (Telegram/Telethon
+ * cannot run natively on Android); state is persisted to
+ * <filesDir>/trader_state.json with the same field names as the PC file, and
+ * the audit log to <filesDir>/trades.jsonl. Writes are atomic (tmp + rename).
+ */
+class TradingEngine(private val ctx: Context) {
+
+    companion object {
+        private const val TAG = "TradingEngine"
+
+        // --- constants mirrored from auto_trader.py ---
+        const val LOOP_SEC_MS = 15_000L
+        const val SIZE_FRACTION = 0.20
+        const val LEVERAGE = 5.0
+        const val MAX_TOKEN_PRICE = 100.0
+        const val FEE_MAKER = 0.001
+        const val FEE_TAKER = 0.002
+        const val FEE_BUFFER = FEE_MAKER + FEE_TAKER // 0.003
+
+        // Stems are PREFIXES of every inflected form (substring matching, as
+        // in the Python: `w in text`).
+        val CLOSE_WORDS = listOf(
+            "закры", "выходим", "вышл", "выхож", "отмен", "авар", "emergency", "ликвид")
+        val TAKE_WORDS = listOf(
+            "фиксир", "четверть", "частичн", "берем профит", "беру профит")
+        val AD_WORDS = listOf(
+            "реклам", "промо", "подпис", "приглаш", "advertis", "sponsor", "марафон", "заходи")
+        // Bare URLs are NOT ad markers (the channel's own analysis posts embed
+        // chart links) — promo wording only, same as the Python fix of 19:26.
+    }
+
+    /** Parsed signal — mirrors the dict scan_signals.parse_signal emits. */
+    data class Signal(
+        val pair: String,        // e.g. "BTC/USDT"
+        val side: String,        // "LONG" | "SHORT"
+        val entry: String,       // raw entry text as in the post
+        val dca: List<Double>,   // Усреднение levels
+        val targets: List<Double>, // Цели
+        val stop: Double,        // Стоп (normalized scalar)
+        val msgId: Long,
+        val date: String
+    ) {
+        fun symbol() = pair.replace("/", "")
+
+        /** State-schema mirror of the Python `sig` sub-object (stop kept as a
+         *  one-element list so PC/phone trader_state.json stay comparable). */
+        fun sigJson(): JSONObject {
+            val o = JSONObject()
+            o.put("pair", pair)
+            o.put("side", side)
+            o.put("entry", entry)
+            val dcaArr = JSONArray()
+            dca.forEach { dcaArr.put(it) }
+            o.put("dca", dcaArr)
+            val tgtArr = JSONArray()
+            targets.forEach { tgtArr.put(it) }
+            o.put("targets", tgtArr)
+            val stopArr = JSONArray()
+            stopArr.put(stop)
+            o.put("stop", stopArr)
+            o.put("msg_id", msgId)
+            if (date.isNotEmpty()) o.put("date", date)
+            return o
+        }
+    }
+
+    // --- files ---
+    private val stateFile = File(ctx.filesDir, "trader_state.json")
+    private val tradesLog = File(ctx.filesDir, "trades.jsonl")
+    private val client = BybitClient(ctx)
+
+    // --- signal queue: LAN agent threads enqueue, the engine thread drains ---
+    private val pending = ArrayDeque<JSONObject>()
+    private val lock = Any()
+
+    private val st: JSONObject = loadState()
+
+    private val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+
+    // --- regexes mirrored from scan_signals.py / auto_trader.py ---
+    private val headerRe =
+        Regex("([A-Z0-9]{1,12})\\s*/\\s*(USDT|USDC|USD|PERP)\\s*\\*{0,2}\\s*(LONG|SHORT)",
+            RegexOption.IGNORE_CASE)
+    private val entryRe = Regex("Вход\\s*:\\s*(.+)", RegexOption.IGNORE_CASE)
+    private val dcaRe = Regex("Усреднение\\s*:\\s*([\\d.,\\s]+)", RegexOption.IGNORE_CASE)
+    private val targetsRe = Regex("Цели\\s*:\\s*([\\d.,\\s]+)", RegexOption.IGNORE_CASE)
+    private val stopFieldRe = Regex("Стоп\\s*:\\s*([\\d.,]+)", RegexOption.IGNORE_CASE)
+    private val stopUpdateRe = Regex("Стоп\\s*:\\s*([\\d.,]+)", RegexOption.IGNORE_CASE)
+
+    // ---------------------------------------------------------------- state
+
+    private fun loadState(): JSONObject {
+        return try {
+            if (stateFile.exists()) JSONObject(stateFile.readText())
+            else JSONObject().put("log_offset", 0).put("positions", JSONObject())
+        } catch (e: Exception) {
+            Log.w(TAG, "state unreadable, starting fresh: ${e.message}")
+            JSONObject().put("log_offset", 0).put("positions", JSONObject())
+        }
+    }
+
+    /** Atomic write: temp file + rename, so a crash mid-write can't corrupt
+     *  state (the Python just overwrites; this is strictly safer). */
+    private fun saveState() {
+        val text = st.toString(1)
+        val tmp = File(ctx.filesDir, "trader_state.json.tmp")
+        try {
+            tmp.writeText(text)
+            if (!tmp.renameTo(stateFile)) {
+                // rename failed (rare) — fall back to direct write
+                stateFile.writeText(text)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "save_state failed: ${e.message}")
+        }
+    }
+
+    /** Audit log line — mirrors trades.jsonl records: {"ts", "action", ...}. */
+    private fun log(action: String, vararg fields: Pair<String, Any?>) {
+        val rec = JSONObject()
+        rec.put("ts", iso.format(Date()))
+        rec.put("action", action)
+        for ((k, v) in fields) {
+            if (v != null) rec.put(k, v)
+        }
+        val line = rec.toString()
+        synchronized(lock) {
+            try { tradesLog.appendText(line + "\n") } catch (e: Exception) {
+                Log.w(TAG, "trades.jsonl append failed: ${e.message}")
+            }
+        }
+        Log.i(TAG, "ACTION $action $line")
+    }
+
+    // --------------------------------------------------------------- numbers
+
+    /** Python `int(x)` truncation toward zero, then * step. */
+    private fun floorToStep(x: Double, step: Double): Double {
+        val n = (x / step).toInt()
+        return n.toDouble() * step
+    }
+
+    /** Python `round(x / step) * step` (kotlin round is half-away-from-zero;
+     *  Python's banker's rounding differs only at an exact .5 — unreachable
+     *  here given float dust). */
+    private fun roundToStep(x: Double, step: Double): Double {
+        val n = round(x / step)
+        return n * step
+    }
+
+    /** Price snapped to the tick size (every limit order + trading-stop in
+     *  the Python snaps to tick before sending). */
+    private fun snapToTick(px: Double, tick: Double): Double = roundToStep(px, tick)
+
+    /** Python `int(q) if q == int(q) else q` -> shortest plain decimal string
+     *  ("3140", "0.002", "42100" — never scientific notation, never ".0"). */
+    private fun fmtNum(d: Double): String {
+        return java.math.BigDecimal(d.toString()).stripTrailingZeros().toPlainString()
+    }
+
+    private fun jsonList(arr: JSONArray?): List<Double> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<Double>()
+        for (i in 0 until arr.length()) out.add(arr.optDouble(i, 0.0))
+        return out
+    }
+
+    private fun arrOf(list: List<String>): JSONArray {
+        val a = JSONArray()
+        list.forEach { a.put(it) }
+        return a
+    }
+
+    // -------------------------------------------------------------- exchange
+
+    private fun walletBalance(): Double {
+        val w = client.getWalletBalance()
+        return w.optString("totalWalletBalance", "").toDoubleOrNull() ?: 0.0
+    }
+
+    private fun tickerPrice(sym: String): Double = client.getPrice(sym)
+
+    private fun instruments(sym: String): JSONObject = client.getInstruments(sym)
+
+    private fun tickOf(sym: String): Double =
+        instruments(sym).getJSONObject("priceFilter").optString("tickSize").toDouble()
+
+    private fun qtyStepOf(sym: String): Double =
+        instruments(sym).getJSONObject("lotSizeFilter").optString("qtyStep").toDouble()
+
+    /** Signed position size (Python position_of: size * (+1 Buy / -1 Sell)). */
+    private fun positionOf(sym: String): Double {
+        val ps = client.getPositions(sym)
+        val p = ps.firstOrNull() ?: return 0.0
+        val size = p.optString("size", "0").toDouble()
+        return size * (if (p.optString("side") == "Buy") 1.0 else -1.0)
+    }
+
+    /** True average entry after any fill (source of truth for BE / resync). */
+    private fun positionAvgPrice(sym: String): Double? {
+        val ps = client.getPositions(sym)
+        val p = ps.firstOrNull() ?: return null
+        if (p.optString("size", "0").toDouble() <= 0.0) return null
+        val ap = p.optString("avgPrice", "")
+        return ap.toDoubleOrNull()
+    }
+
+    private fun openOrderIds(sym: String): Set<String> =
+        client.getOrders(sym).map { it.optString("orderId", "") }.toSet()
+
+    private fun cancelAllOrders(sym: String) {
+        for (o in client.getOrders(sym)) {
+            val id = o.optString("orderId", "")
+            if (id.isEmpty()) continue
+            try { client.cancelOrder(sym, id) } catch (_: Exception) { /* best-effort */ }
+        }
+    }
+
+    /** Result of an order attempt — the Python reads retCode from the response
+     *  dict; the Kotlin client throws on retCode != 0, so wrap it. */
+    private data class OrderResult(val ok: Boolean, val orderId: String?, val retCode: Int, val msg: String)
+
+    private fun placeOrderSafe(
+        sym: String, side: String, orderType: String, qty: String,
+        price: String?, reduceOnly: Boolean, timeInForce: String? = null
+    ): OrderResult {
+        try {
+            val r = client.placeOrder(sym, side, orderType, qty, price, reduceOnly, timeInForce)
+            val id = r.optJSONObject("result")?.optString("orderId", "") ?: ""
+            return OrderResult(true, if (id.isEmpty()) null else id, 0, "")
+        } catch (e: Exception) {
+            return OrderResult(false, null, -1, e.message ?: "unknown")
+        }
+    }
+
+    /** Best-effort leverage set (auto_trader.py set_leverage_try): this
+     *  account's API rejects every value (ErrCode 10001), on failure sizing
+     *  falls back to the un-multiplied rule. */
+    private fun setLeverageTry(sym: String): Boolean {
+        try {
+            client.setLeverage(sym, fmtNum(LEVERAGE))
+            return true
+        } catch (e: Exception) {
+            log("leverage_set_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+            return false
+        }
+    }
+
+    /** set_protect: SL + position TP in one trading-stop call, both snapped
+     *  to tick. Returns retCode (0 = set), or -1 on failure (the Kotlin
+     *  client throws instead of returning a retCode — treated as failure and
+     *  logged, mirroring the Python's sl_id = None outcome). */
+    private fun setProtect(sym: String, slPx: Double, tpPx: Double): Int {
+        val tick = tickOf(sym)
+        return try {
+            client.setTradingStop(sym, snapToTick(slPx, tick), snapToTick(tpPx, tick))
+            0
+        } catch (e: Exception) {
+            log("protect_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+            -1
+        }
+    }
+
+    /** place_tps: partial TP rungs; last rung = farthest target (highest price
+     *  for LONG, lowest for SHORT); qty rounded to lot step. */
+    private fun placeTps(
+        sym: String, pos: Double, targets: List<Double>,
+        tick: Double, qtyStep: Double
+    ): List<String> {
+        val side = if (pos > 0) "Sell" else "Buy"
+        val ts = if (pos < 0) targets.sortedByDescending { it } else targets.sortedBy { it }
+        val qty = kotlin.math.abs(pos)
+        val n = ts.size
+        if (n == 0) return emptyList()
+        val base = floorToStep(qty / n, qtyStep)
+        val parts = MutableList(n) { i -> if (i < n - 1) base else qty - base * (n - 1) }
+        // snap each rung to the lot step (float dust caused ErrCode 10001)
+        val snapped = parts.map { roundToStep(it, qtyStep) }
+        val ids = mutableListOf<String>()
+        for (i in 0 until n) {
+            val q = snapped[i]
+            if (q <= 0.0) continue
+            val r = placeOrderSafe(sym, side, "Limit", fmtNum(q),
+                fmtNum(snapToTick(ts[i], tick)), true)
+            if (r.ok && r.orderId != null) ids.add(r.orderId)
+        }
+        return ids
+    }
+
+    /** place_dca_add: GTC Limit add at the Усреднение level, same side as the
+     *  position, 100% of initial size, NOT reduce-only. Returns orderId or
+     *  null (sub-lot-step add is rejected with retCode 110007, as in the
+     *  Python). */
+    private fun placeDcaAdd(
+        side: String, sym: String, dcaPx: Double, initQty: Double
+    ): String? {
+        val qtyStep = qtyStepOf(sym)
+        val tick = tickOf(sym)
+        val addQty = floorToStep(initQty, qtyStep)
+        if (addQty < qtyStep) {
+            log("dca_limit_failed", "symbol" to sym, "retCode" to 110007,
+                "msg" to "add qty below lot step")
+            return null
+        }
+        val r = placeOrderSafe(sym, side, "Limit", fmtNum(addQty),
+            fmtNum(snapToTick(dcaPx, tick)), false, "GTC")
+        return if (r.ok) r.orderId else null
+    }
+
+    /** sync_orders: cancel everything, re-set trading-stop (SL + TP backstop
+     *  at the farthest target), rebuild the TP ladder at the current size.
+     *  slPx mirrors the Python `sl_px or sig["stop"][0]` resolution. */
+    private fun syncOrders(
+        sym: String, pos: Double, side: String, targets: List<Double>, sigStop: Double, slPx: Double?
+    ): Pair<List<String>, Int> {
+        cancelAllOrders(sym)
+        val tick = tickOf(sym)
+        val qtyStep = qtyStepOf(sym)
+        val far = if (side == "LONG") targets.maxOrNull() ?: 0.0 else targets.minOrNull() ?: 0.0
+        val sl = slPx ?: sigStop
+        val rc = setProtect(sym, sl, far)
+        val tpIds = placeTps(sym, pos, targets, tick, qtyStep)
+        return Pair(tpIds, rc)
+    }
+
+    /** sig["stop"][0] from a state position object. */
+    private fun sigStop(p: JSONObject): Double =
+        jsonList(p.getJSONObject("sig").optJSONArray("stop")).firstOrNull() ?: 0.0
+
+    private fun darrOf(list: List<Double>): JSONArray {
+        val a = JSONArray()
+        list.forEach { a.put(it) }
+        return a
+    }
+
+    // ------------------------------------------------------- signal ingest
+
+    /** Enqueue a raw payload (structured signal object or update-post text).
+     *  Non-blocking; the engine thread processes it on its next tick. */
+    fun ingestSignal(json: JSONObject) {
+        synchronized(pending) { pending.addLast(json) }
+    }
+
+    private fun drainSignals() {
+        val items = synchronized(pending) { val c = pending.toList(); pending.clear(); c }
+        for (j in items) {
+            // one bad record must never kill the trader (crash-loop fix)
+            try {
+                val sigJson = j.optJSONObject("signal")
+                if (sigJson != null) {
+                    val sig = signalFromJson(sigJson)
+                    if (sig != null) {
+                        val sym = sig.symbol()
+                        if (st.getJSONObject("positions").has(sym)) {
+                            log("signal_skipped_duplicate", "pair" to sig.pair)
+                        } else {
+                            openPosition(sig)
+                        }
+                    }
+                } else {
+                    val text = j.optString("text", "")
+                    if (text.isNotEmpty()) {
+                        val sig = parseSignalText(text)
+                        if (sig != null) {
+                            val sym = sig.symbol()
+                            if (st.getJSONObject("positions").has(sym)) {
+                                log("signal_skipped_duplicate", "pair" to sig.pair)
+                            } else {
+                                openPosition(sig)
+                            }
+                        } else {
+                            // not a signal — classify as channel update post
+                            handleUpdateText(text, j.optLong("msg_id", 0L))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                log("record_error", "msg_id" to j.optLong("msg_id", 0L),
+                    "err" to (e.message ?: "").take(200))
+            }
+        }
+    }
+
+    /** Structured signal from the PC watcher: {"pair","side","entry","dca",
+     *  "targets","stop","msg_id","date"} — dca/targets/stop may be arrays or
+     *  scalars. */
+    private fun signalFromJson(j: JSONObject): Signal? {
+        val pair = j.optString("pair", "")
+        val side = j.optString("side", "").uppercase()
+        if (pair.isEmpty() || (side != "LONG" && side != "SHORT")) return null
+        val dca = when {
+            j.has("dca") && j.optJSONArray("dca") != null -> jsonList(j.optJSONArray("dca"))
+            j.has("dca") -> listOf(j.optDouble("dca", 0.0))
+            else -> emptyList()
+        }
+        val targets = when {
+            j.has("targets") && j.optJSONArray("targets") != null -> jsonList(j.optJSONArray("targets"))
+            j.has("targets") -> listOf(j.optDouble("targets", 0.0))
+            else -> emptyList()
+        }
+        val stop = when {
+            j.has("stop") && j.optJSONArray("stop") != null -> jsonList(j.optJSONArray("stop")).firstOrNull() ?: 0.0
+            j.has("stop") -> j.optDouble("stop", 0.0)
+            else -> 0.0
+        }
+        // same guard as scan_signals.parse_signal: at least one numeric field
+        if (dca.isEmpty() && targets.isEmpty() && stop <= 0.0) return null
+        return Signal(pair, side, j.optString("entry", ""), dca, targets, stop,
+            j.optLong("msg_id", 0L), j.optString("date", ""))
+    }
+
+    /** Raw-text parser mirroring scan_signals.parse_signal: header like
+     *  "**BTC/USDT LONG**", fields "Вход:", "Усреднение:", "Цели:", "Стоп:". */
+    fun parseSignalText(text: String): Signal? {
+        val t = text.replace("*", "")
+        val m = headerRe.find(t) ?: return null
+        val pair = "${m.groupValues[1]}/${m.groupValues[2]}"
+        val side = m.groupValues[3].uppercase()
+        val entry = entryRe.find(t)?.groupValues?.get(1)?.trim() ?: ""
+        val dca = parseNums(dcaRe.find(t)?.groupValues?.get(1))
+        val targets = parseNums(targetsRe.find(t)?.groupValues?.get(1))
+        val stop = parseNums(stopFieldRe.find(t)?.groupValues?.get(1)).firstOrNull() ?: 0.0
+        // only count as signal if at least one numeric field parsed
+        if (dca.isEmpty() && targets.isEmpty() && stop <= 0.0) return null
+        return Signal(pair, side, entry, dca, targets, stop, 0L, "")
+    }
+
+    private fun parseNums(s: String?): List<Double> {
+        if (s == null) return emptyList()
+        return s.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            .mapNotNull { it.replace(",", ".").toDoubleOrNull() }
+    }
+
+    // -------------------------------------------------------- new positions
+
+    private fun openPosition(sig: Signal) {
+        val sym = sig.symbol()
+        val qtyStep = qtyStepOf(sym)
+        val price = tickerPrice(sym)
+        val tokenPx = sig.dca.firstOrNull() ?: price
+        if (tokenPx > MAX_TOKEN_PRICE) {
+            log("signal_skipped_price_cap", "pair" to sig.pair, "price" to tokenPx)
+            return
+        }
+        val bal = walletBalance()
+        // leverage multiplier: notional = 20% x LEVERAGE; floor rule: Bybit
+        // rejects market entries < 5 USDT (reduce-only exempt).
+        val levOk = setLeverageTry(sym)
+        val notional = if (levOk) maxOf(bal * SIZE_FRACTION * LEVERAGE, 5.0)
+                       else maxOf(bal * SIZE_FRACTION, 5.0)
+        val coin = notional / price
+        val contracts = ceil(coin / qtyStep) * qtyStep // qty in token units, multiple of lot step
+        if (contracts < 1.0) {
+            log("signal_skipped_too_small", "pair" to sig.pair, "notional" to notional)
+            return
+        }
+        val side = if (sig.side == "LONG") "Buy" else "Sell"
+        val r = placeOrderSafe(sym, side, "Market", fmtNum(contracts), null, false)
+        log("entry_placed", "symbol" to sym, "side" to side, "qty" to contracts,
+            "orderId" to r.orderId, "retCode" to r.retCode)
+        if (!r.ok) return
+        Thread.sleep(1_000)
+        val pos = positionOf(sym)
+        val (tpIds, rc) = syncOrders(sym, pos, sig.side, sig.targets, sig.stop, null)
+        val dcaPx = sig.dca.firstOrNull()
+        // DCA must fire on a real cross: if price is already past dca at entry, skip.
+        val dcaDone = dcaPx != null &&
+            ((sig.side == "LONG" && price <= dcaPx) || (sig.side == "SHORT" && price >= dcaPx))
+        // pre-placed exchange Limit DCA (closes the sub-15s spike window); on
+        // placement failure fall back to market-watch (dca_order_id stays null).
+        var dcaOrderId: String? = null
+        if (dcaPx != null && !dcaDone) {
+            val placed = placeDcaAdd(side, sym, dcaPx, kotlin.math.abs(pos))
+            if (placed != null) {
+                dcaOrderId = placed
+                log("dca_limit_placed", "symbol" to sym, "orderId" to placed,
+                    "price" to dcaPx, "qty" to kotlin.math.abs(pos))
+            } else {
+                log("dca_limit_failed", "symbol" to sym)
+            }
+        }
+        val p = JSONObject()
+        p.put("pair", sig.pair)
+        p.put("side", sig.side)
+        p.put("qty", pos)
+        p.put("init_qty", kotlin.math.abs(pos))
+        p.put("avg_px", price)
+        p.put("be_done", false)
+        p.put("dca_done", dcaDone)
+        if (dcaPx != null) p.put("dca_px", dcaPx) else p.put("dca_px", JSONObject.NULL)
+        if (dcaOrderId != null) p.put("dca_order_id", dcaOrderId) else p.put("dca_order_id", JSONObject.NULL)
+        if (rc == 0) p.put("sl_id", "trading-stop") else p.put("sl_id", JSONObject.NULL)
+        p.put("tp_ids", arrOf(tpIds))
+        p.put("sig", sig.sigJson())
+        st.getJSONObject("positions").put(sym, p)
+        saveState()
+        log("position_open", "symbol" to sym, "qty" to pos,
+            "sl" to (if (rc == 0) "trading-stop" else null),
+            "tps" to tpIds, "dca_order_id" to dcaOrderId)
+    }
+
+    // ------------------------------------------------- update-post handling
+
+    /** True when a post clearly relates to an open trade: it names an open
+     *  symbol, or there is exactly one open position and the post is short. */
+    private fun mentionsOpen(text: String): Boolean {
+        val up = text.uppercase()
+        val positions = st.getJSONObject("positions")
+        val it = positions.keys()
+        while (it.hasNext()) {
+            val sym = it.next()
+            val p = positions.optJSONObject(sym) ?: continue
+            val base = p.optString("pair", "").split("/").firstOrNull() ?: ""
+            if (base.isNotEmpty() && up.contains(base)) return true
+        }
+        return false
+    }
+
+    /** handle_updates: Стоп:<price> moves all stops; CLOSE stems market-close
+     *  everything; TAKE stems cut 25% of the single open position; AD stems
+     *  and unrelated posts are logged only. */
+    private fun handleUpdateText(text: String, msgId: Long) {
+        val low = text.lowercase()
+        val positions = st.getJSONObject("positions")
+        if (AD_WORDS.any { low.contains(it) }) {
+            log("post_skipped_ad", "msg_id" to msgId)
+            return
+        }
+        val tradeLike = mentionsOpen(text) || (positions.length() == 1 && text.length < 250)
+        if (!tradeLike) {
+            log("post_logged_info", "msg_id" to msgId) // info only, never traded
+            return
+        }
+        val m = stopUpdateRe.find(text)
+        if (m != null && positions.length() > 0) {
+            val px = m.groupValues[1].replace(",", ".").toDoubleOrNull()
+            if (px != null) {
+                val it = positions.keys()
+                val syms = mutableListOf<String>()
+                while (it.hasNext()) syms.add(it.next())
+                for (sym in syms) {
+                    val p = positions.optJSONObject(sym) ?: continue
+                    cancelAllOrders(sym)
+                    val tick = tickOf(sym)
+                    val qtyStep = qtyStepOf(sym)
+                    val targets = jsonList(p.getJSONObject("sig").optJSONArray("targets"))
+                    val side = p.optString("side")
+                    val far = if (side == "LONG") targets.maxOrNull() ?: 0.0 else targets.minOrNull() ?: 0.0
+                    val rc = setProtect(sym, px, far)
+                    p.put("tp_ids", arrOf(placeTps(sym, p.optDouble("qty", 0.0), targets, tick, qtyStep)))
+                    if (rc == 0) p.put("sl_id", "trading-stop") else p.put("sl_id", JSONObject.NULL)
+                    saveState()
+                    log("stop_moved", "symbol" to sym, "price" to px, "retCode" to rc)
+                }
+            }
+            return
+        }
+        val openSyms = mutableListOf<String>()
+        val it2 = positions.keys()
+        while (it2.hasNext()) openSyms.add(it2.next())
+        if (CLOSE_WORDS.any { low.contains(it) } && openSyms.isNotEmpty()) {
+            for (sym in openSyms) {
+                val p = positions.optJSONObject(sym) ?: continue
+                val pos = p.optDouble("qty", 0.0)
+                if (pos != 0.0) {
+                    val side = if (pos > 0) "Sell" else "Buy"
+                    val r = placeOrderSafe(sym, side, "Market", fmtNum(kotlin.math.abs(pos)), null, true)
+                    log("closed_by_update", "symbol" to sym, "retCode" to r.retCode)
+                }
+                cancelAllOrders(sym)
+                positions.remove(sym)
+            }
+            saveState()
+            return
+        }
+        if (TAKE_WORDS.any { low.contains(it) } && openSyms.size == 1) {
+            val sym = openSyms[0]
+            val p = positions.optJSONObject(sym) ?: return
+            val pos = p.optDouble("qty", 0.0)
+            val qtyStep = qtyStepOf(sym)
+            // true 25%, lot-step aligned, floor qty_step
+            val cut = maxOf(qtyStep, roundToStep(kotlin.math.abs(pos) * 0.25, qtyStep))
+            if (pos != 0.0) {
+                val side = if (pos > 0) "Sell" else "Buy"
+                val qcut = minOf(cut, kotlin.math.abs(pos))
+                val r = placeOrderSafe(sym, side, "Market", fmtNum(qcut), null, true)
+                log("partial_take_profit", "symbol" to sym, "qty" to qcut, "retCode" to r.retCode)
+            }
+            return
+        }
+    }
+
+    // --------------------------------------------------------- manage loop
+
+    private fun posTargets(p: JSONObject): List<Double> =
+        jsonList(p.getJSONObject("sig").optJSONArray("targets"))
+
+    private fun managePositions() {
+        val positions = st.getJSONObject("positions")
+        val keysIt = positions.keys()
+        val syms = mutableListOf<String>()
+        while (keysIt.hasNext()) syms.add(keysIt.next())
+
+        for (sym in syms) {
+            val p = positions.optJSONObject(sym) ?: continue
+            val pos = positionOf(sym)
+            if (pos == 0.0) {
+                cancelAllOrders(sym)
+                positions.remove(sym)
+                saveState()
+                log("position_closed", "symbol" to sym)
+                continue
+            }
+            val oldQty = p.optDouble("qty", 0.0)
+            if (kotlin.math.abs(pos) != kotlin.math.abs(oldQty)) {
+                // size changed (DCA limit fill / TP fill / manual): refresh avg
+                // from the exchange, mark a DCA fill, resync the ladder at the
+                // new size and log any targets already crossed.
+                val exAvg = positionAvgPrice(sym)
+                if (exAvg != null) p.put("avg_px", exAvg)
+                val dcaOrderId = p.optString("dca_order_id", "")
+                if (dcaOrderId.isNotEmpty() && kotlin.math.abs(pos) > kotlin.math.abs(oldQty)) {
+                    p.put("dca_done", true)
+                    p.put("dca_order_id", JSONObject.NULL)
+                    log("dca_filled", "symbol" to sym, "qty" to pos)
+                }
+                val cur = tickerPrice(sym)
+                val targets = posTargets(p)
+                val side = p.optString("side")
+                val crossed = targets.filter {
+                    (side == "LONG" && cur >= it) || (side == "SHORT" && cur <= it)
+                }
+                val slPx = if (p.optBoolean("be_done") && !p.isNull("avg_px"))
+                    p.optDouble("avg_px", 0.0) else null
+                val (tpIds, rc) = syncOrders(sym, pos, side, targets, sigStop(p), slPx)
+                p.put("qty", pos)
+                p.put("tp_ids", arrOf(tpIds))
+                if (rc == 0) p.put("sl_id", "trading-stop") else p.put("sl_id", JSONObject.NULL)
+                saveState()
+                log("orders_resynced", "symbol" to sym, "qty" to pos,
+                    "crossed_targets" to darrOf(crossed),
+                    "retCode" to rc)
+            }
+
+            // DCA add — two modes:
+            //  * limit mode: pre-placed exchange Limit at the Усреднение level
+            //    (dca_order_id); if a resync cancelled it without a fill, re-place.
+            //  * market-watch mode (legacy, no dca_order_id): fire a market add
+            //    when price crosses dca_px, then resync at the new size.
+            val dcaDone = p.optBoolean("dca_done")
+            if (!p.isNull("dca_px") && !dcaDone) {
+                val dcaPx = p.optDouble("dca_px", 0.0)
+                val side = p.optString("side")
+                val dcaOrderId = p.optString("dca_order_id", "")
+                if (dcaOrderId.isNotEmpty()) {
+                    val openIds = openOrderIds(sym)
+                    if (!openIds.contains(dcaOrderId)) {
+                        // gone without a fill (e.g. a resync cancelled it) -> re-place
+                        val r = placeDcaAdd(if (side == "LONG") "Buy" else "Sell",
+                            sym, dcaPx, p.optDouble("init_qty", 0.0))
+                        if (r != null) {
+                            p.put("dca_order_id", r)
+                            saveState()
+                            log("dca_rearmed", "symbol" to sym, "orderId" to r)
+                        } else {
+                            // placement failed -> fall back to market-watch
+                            p.put("dca_order_id", JSONObject.NULL)
+                            saveState()
+                            log("dca_rearm_failed_market_fallback", "symbol" to sym)
+                        }
+                    }
+                } else {
+                    val px = tickerPrice(sym)
+                    val trig = (side == "LONG" && px <= dcaPx) || (side == "SHORT" && px >= dcaPx)
+                    if (trig) {
+                        // DCA add = 100% of initial position
+                        val qtyStep = qtyStepOf(sym)
+                        val contracts = floorToStep(p.optDouble("init_qty", 0.0), qtyStep)
+                        if (contracts >= 1.0) {
+                            val r = placeOrderSafe(sym, if (side == "LONG") "Buy" else "Sell",
+                                "Market", fmtNum(contracts), null, false)
+                            log("dca_added", "symbol" to sym, "qty" to contracts, "retCode" to r.retCode)
+                            if (r.ok) {
+                                p.put("dca_done", true)
+                                // equal-size add -> simple average
+                                p.put("avg_px", (p.optDouble("avg_px", 0.0) + px) / 2.0)
+                                // resync TP ladder + trading-stop at the NEW size
+                                // (same iteration) and report crossed targets.
+                                val newPos = positionOf(sym)
+                                val cur = tickerPrice(sym)
+                                val targets = posTargets(p)
+                                val crossed = targets.filter {
+                                    (side == "LONG" && cur >= it) || (side == "SHORT" && cur <= it)
+                                }
+                                val slPx = if (p.optBoolean("be_done") && !p.isNull("avg_px"))
+                                    p.optDouble("avg_px", 0.0) else null
+                                val (tpIds, rc) = syncOrders(sym, newPos, side, targets, sigStop(p), slPx)
+                                p.put("qty", newPos)
+                                p.put("tp_ids", arrOf(tpIds))
+                                if (rc == 0) p.put("sl_id", "trading-stop") else p.put("sl_id", JSONObject.NULL)
+                                saveState()
+                                log("dca_resynced", "symbol" to sym, "qty" to newPos,
+                                    "crossed_targets" to darrOf(crossed),
+                                    "retCode" to rc)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // rule: first target reached -> SL to fee-adjusted break-even, and
+            // cancel any still-resting DCA add order.
+            val targets = posTargets(p)
+            if (!p.optBoolean("be_done") && targets.isNotEmpty()) {
+                val side = p.optString("side")
+                val first = if (side == "LONG") targets.minOrNull() ?: 0.0 else targets.maxOrNull() ?: 0.0
+                val far = if (side == "LONG") targets.maxOrNull() ?: 0.0 else targets.minOrNull() ?: 0.0
+                val px = tickerPrice(sym)
+                val hit = (side == "LONG" && px >= first) || (side == "SHORT" && px <= first)
+                if (hit) {
+                    // fee-adjusted break-even: offset the SL by commission on
+                    // the favorable side (LONG above avg, SHORT below avg).
+                    val avg = if (!p.isNull("avg_px")) p.optDouble("avg_px", 0.0) else px
+                    val bePx = if (side == "LONG") avg * (1.0 + FEE_BUFFER) else avg * (1.0 - FEE_BUFFER)
+                    val rc = setProtect(sym, bePx, far)
+                    if (rc == 0) {
+                        p.put("be_done", true)
+                        val dcaOrderId = p.optString("dca_order_id", "")
+                        if (dcaOrderId.isNotEmpty()) {
+                            try {
+                                client.cancelOrder(sym, dcaOrderId)
+                                p.put("dca_order_id", JSONObject.NULL)
+                                log("dca_cancelled_first_target", "symbol" to sym)
+                            } catch (e: Exception) {
+                                log("dca_cancel_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+                            }
+                        }
+                        saveState()
+                        log("sl_breakeven_moved", "symbol" to sym, "price" to bePx)
+                    }
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- main loop
+
+    /** Blocking engine loop (run on the daemon thread by EngineController):
+     *  drain queued signals -> manage positions -> save -> heartbeat -> 15 s.
+     *  Exits when the running flag clears. */
+    fun runLoop() {
+        client.loadCredentials()
+        while (EngineController.isRunning(ctx)) {
+            try {
+                drainSignals()
+            } catch (e: Exception) {
+                log("signal_error", "err" to (e.message ?: "").take(200))
+            }
+            try {
+                managePositions()
+            } catch (e: Exception) {
+                log("manage_error", "err" to (e.message ?: "").take(200))
+            }
+            saveState()
+            EngineController.touchHeartbeat(ctx)
+            try {
+                Thread.sleep(LOOP_SEC_MS)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        saveState()
+        EngineController.touchHeartbeat(ctx)
+    }
+}

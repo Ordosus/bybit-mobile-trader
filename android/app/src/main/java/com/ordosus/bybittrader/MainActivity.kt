@@ -122,6 +122,10 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, SettingsActivity::class.java))
             return true
         }
+        if (item.itemId == R.id.menu_telegram) {
+            startActivity(Intent(this, TelegramAuthActivity::class.java))
+            return true
+        }
         return super.onOptionsItemSelected(item)
     }
 
@@ -146,6 +150,14 @@ class MainActivity : AppCompatActivity() {
             val positionsCopy = positions
             val err = error
             val engine = EngineController.isRunning(this)
+            // Engine liveness detail: heartbeat age (the engine ticks every
+            // 15 s, so a fresh heartbeat means the 15-s loop is alive).
+            val hbAgeMs = EngineController.lastHeartbeat(this)
+            val hbAge = if (hbAgeMs > 0) {
+                val s = (System.currentTimeMillis() - hbAgeMs) / 1000
+                if (s < 60) "${s}s" else if (s < 3600) "${s / 60}m" else "${s / 3600}h"
+            } else "never"
+            val tracked = positionsCopy.size
             val pending = updater.pendingApk() != null
             val ts = tsFormat.format(Date())
 
@@ -160,7 +172,7 @@ class MainActivity : AppCompatActivity() {
                     tvBalance.text = getString(R.string.balance_fmt, eq, avail)
                 }
 
-                tvEngine.text = if (engine) getString(R.string.engine_running)
+                tvEngine.text = if (engine) getString(R.string.engine_running, hbAge, tracked)
                                 else getString(R.string.engine_stopped)
                 btnEngine.text = if (engine) getString(R.string.stop_engine)
                                  else getString(R.string.start_engine)
