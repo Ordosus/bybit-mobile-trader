@@ -1,7 +1,7 @@
-# send-command.ps1 — supervisor-side tool: send a command to the phone's LAN agent.
+# send-command.ps1 -- supervisor-side tool: send a command to the phone's LAN agent.
 # Usage: .\send-command.ps1 -PhoneIp <ip> [-Action <action>]
 # Actions: update | update_now | status | engine_status | start_engine | stop_engine | restart_engine | signal | ping
-# ("update" = supervisor's custom update signal — the phone runs ONE manifest
+# ("update" = supervisor's custom update signal -- the phone runs ONE manifest
 #  check on demand; it never polls GitHub on its own.)
 param(
     [Parameter(Mandatory = $true)]  [string]$PhoneIp,
@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 # PS 5.1 quirk: $PSScriptRoot is empty inside param() defaults when the script
-# is launched via powershell.exe -File — resolve it in the body instead.
+# is launched via powershell.exe -File -- resolve it in the body instead.
 if (-not $SecretFile) { $SecretFile = Join-Path $PSScriptRoot "agent_secret.txt" }
 if (-not (Test-Path $SecretFile)) { throw "Secret file not found: $SecretFile (generate on both ends; never commit it)" }
 $secret = (Get-Content $SecretFile -Raw).Trim()

@@ -1,6 +1,6 @@
-# trigger-update.ps1 — supervisor-driven release pipeline.
+# trigger-update.ps1 -- supervisor-driven release pipeline.
 # User decision 2026-12-23: updates originate from the PC; the phone NEVER
-# polls GitHub on its own — it waits for this script's "update" signal.
+# polls GitHub on its own -- it waits for this script's "update" signal.
 #
 # What it does, end to end:
 #   1. Bump update/manifest.json version (+ timestamp, clear stale sha256),
@@ -8,7 +8,7 @@
 #   2. Wait for the "Build Android APK" CI run on that commit to finish
 #      (the workflow builds the APK, publishes release v<version>, and
 #      auto-commits the manifest sha256 with [skip ci]).
-#   3. Send the phone's LAN agent the custom "update" signal — the phone
+#   3. Send the phone's LAN agent the custom "update" signal -- the phone
 #      then runs ONE manifest check, downloads the new APK, verifies
 #      SHA-256, and shows a "tap to install" notification (Android always
 #      requires one user tap; it cannot self-install).
@@ -26,17 +26,18 @@ param(
 
 $ErrorActionPreference = "Stop"
 # PS 5.1 quirk: $PSScriptRoot is empty inside param() defaults when the script
-# is launched via powershell.exe -File — resolve it in the body instead.
+# is launched via powershell.exe -File -- resolve it in the body instead.
 if (-not $RepoDir) { $RepoDir = Join-Path $PSScriptRoot ".." }
 if (-not $SendCmd) { $SendCmd = Join-Path $PSScriptRoot "send-command.ps1" }
 $repo = "Ordosus/bybit-mobile-trader"
 
 # --- GitHub token (optional; used only for CI-wait polling) ---
-$token = if ($env:GH_TOKEN) { $env:GH_TOKEN }
-         elseif (Test-Path (Join-Path $PSScriptRoot "github_token.txt")) {
-             (Get-Content (Join-Path $PSScriptRoot "github_token.txt") -Raw).Trim()
-         } else { $null }
-@apiHeaders = @{ Accept = "application/vnd.github+json" }
+$token = $null
+if ($env:GH_TOKEN) { $token = $env:GH_TOKEN }
+elseif (Test-Path (Join-Path $PSScriptRoot "github_token.txt")) {
+    $token = (Get-Content (Join-Path $PSScriptRoot "github_token.txt") -Raw).Trim()
+}
+$apiHeaders = @{ Accept = "application/vnd.github+json" }
 if ($token) { $apiHeaders["Authorization"] = "token $token" }
 
 # --- 1) bump manifest + push ---
@@ -48,7 +49,7 @@ $m.updated = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 # phone check mid-build never verifies against the previous build's hash.
 $m.components.android_app.sha256 = ""
 # Write WITHOUT BOM: the phone's org.json parser rejects a leading BOM.
-# (PS 5.1 `Set-Content -Encoding UTF8` adds one — hence WriteAllText.)
+# (PS 5.1 `Set-Content -Encoding UTF8` adds one -- hence WriteAllText.)
 $json = ($m | ConvertTo-Json -Depth 10) + "`n"
 [IO.File]::WriteAllText($manifestPath, $json)
 
@@ -78,15 +79,15 @@ while ((Get-Date) -lt $deadline) {
     if (-not $run) { Write-Host "  no run yet for $($headSha.Substring(0,7))..."; continue }
     if ($run.status -eq "completed") {
         if ($run.conclusion -eq "success") { $green = $true; break }
-        throw "CI run failed (conclusion: $($run.conclusion)) — fix before signaling the phone."
+        throw "CI run failed (conclusion: $($run.conclusion)) -- fix before signaling the phone."
     }
     Write-Host "  run #$($run.run_number): $($run.status) ..."
 }
 if (-not $green) { throw "Timed out after $CiTimeoutMinutes min waiting for CI." }
 
 # --- 3) supervisor update signal to the phone ---
-Write-Host "CI green — release v$($m.version) published with manifest sha256 filled."
+Write-Host "CI green -- release v$($m.version) published with manifest sha256 filled."
 Write-Host "Sending 'update' signal to the phone..."
 & $SendCmd -PhoneIp $PhoneIp -Action update
 
-Write-Host "Done. On the phone a 'tap to install' notification appears — one tap installs it."
+Write-Host "Done. On the phone a 'tap to install' notification appears -- one tap installs it."
