@@ -23,7 +23,7 @@ android {
             // supervisor-pushed updates: Android refuses to reinstall over an
             // existing install when signatures differ, and uninstalling would
             // wipe the TDLib session, agent secret and trader state.
-            storeFile file("debug.keystore")
+            storeFile file("../debug.keystore") // keystore pinned at android/debug.keystore (one level up from this module)
             storePassword "android"
             keyAlias "androiddebugkey"
             keyPassword "android"
