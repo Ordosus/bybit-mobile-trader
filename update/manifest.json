@@ -3,7 +3,7 @@
   "updated": "2026-12-23T03:05:00+02:00",
   "min_app_version": 1,
   "components": {
-    "android_app": { "version": 2, "artifact": "android/app-debug.apk", "sha256": "" },
+    "android_app": { "version": 2, "artifact": "android/app-debug.apk", "sha256": "aec94f8c3a38bc834c8fde68180f491cd780618aa303997e88b413dda2d3ef1a" },
     "trader_engine": { "version": 1, "paths": ["src/bybit/", "src/telegram/"] },
     "scripts": { "version": 1, "paths": ["scripts/"] }
   },
