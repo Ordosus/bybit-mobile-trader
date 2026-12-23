@@ -77,8 +77,14 @@ class TelegramWatcher(private val ctx: Context) {
         /** The watched signals channel (same id as scan_signals.py CHANNEL_ID). */
         const val CHANNEL_ID = 1633253042L
 
-        /** Pre-filled phone number for the auth screen. */
-        const val DEFAULT_PHONE = "+380916043618"
+        /** Settings-screen field that stores the login phone number. */
+        const val PHONE_FILE = "telegram_phone.txt"
+
+        /** Saved Telegram phone number (set in Settings), or null if unset. */
+        fun savedPhone(context: Context): String? {
+            val f = File(context.filesDir, PHONE_FILE)
+            return if (f.exists()) f.readText().trim().ifEmpty { null } else null
+        }
 
         private const val TAG = "TelegramWatcher"
 
@@ -108,8 +114,9 @@ class TelegramWatcher(private val ctx: Context) {
 
     /**
      * Create the TDLib client and start collecting updates. Idempotent.
-     * Auth starts at the first UpdateAuthorizationState (WaitPhoneNumber), where
-     * the default phone number is submitted automatically.
+     * Auth starts at the first UpdateAuthorizationState (WaitPhoneNumber):
+     * if a phone number was saved in Settings it is submitted automatically,
+     * otherwise the UI asks for one.
      */
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -236,9 +243,12 @@ class TelegramWatcher(private val ctx: Context) {
         when (state) {
             is TdApi.AuthorizationStateWaitPhoneNumber -> {
                 authState = AuthState.AWAITING_PHONE
-                // Kick off phone auth automatically with the default number;
-                // the UI can resubmit a different one via submitPhoneNumber().
-                launchSend(c) { c.send(TdApi.SetAuthenticationPhoneNumber(DEFAULT_PHONE, null)) }
+                // Auto-submit the Settings-saved number if there is one;
+                // otherwise the auth screen collects it from the user.
+                val saved = savedPhone(ctx)
+                if (saved != null) {
+                    launchSend(c) { c.send(TdApi.SetAuthenticationPhoneNumber(saved, null)) }
+                }
             }
             is TdApi.AuthorizationStateWaitCode -> {
                 authState = AuthState.AWAITING_CODE

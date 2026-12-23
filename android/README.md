@@ -37,18 +37,19 @@ for updates, status and engine control.
      (or file manager), then tap the downloaded APK once.
    - Or: `adb install app-debug.apk` from a PC with adb.
 3. Open the app → top-right menu **Settings** → paste the Bybit API key and
-   secret (and the LAN agent secret — any random string, shared with the PC)
-   → Save.
+   secret (and the LAN agent secret — any random string, shared with the PC;
+   optionally the Telegram phone number for login) → Save.
 4. One-time Telegram login: menu → **Telegram login / status** → enter the
-   phone number, confirm the code Telegram sends. The session persists
-   across restarts; the watcher needs no further interaction.
+   phone number (pre-filled from Settings if set there), confirm the code
+   Telegram sends. The session persists across restarts; the watcher needs
+   no further interaction.
 
 ### First run: credentials (IMPORTANT — no hardcoded keys, anywhere)
 
 `adb push` into `/data/data/com.ordosus.bybittrader/files/` is impossible
 without root. Instead, use the in-app **Settings** screen (top-right ⋮ menu
-on the dashboard): it has three fields — API key, API secret, agent secret —
-and writes them to the app's private files dir:
+on the dashboard): it has four fields — API key, API secret, agent secret,
+Telegram phone number — and writes them to the app's private files dir:
 
 - `<filesDir>/bybit_credentials.json` → `{"api_key": "...", "api_secret": "..."}`
 - `<filesDir>/agent_secret.txt` → shared secret for the LAN agent

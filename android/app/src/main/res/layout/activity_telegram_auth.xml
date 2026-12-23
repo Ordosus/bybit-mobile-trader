@@ -39,8 +39,7 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
         android:hint="Phone number (international format)"
-        android:inputType="phone"
-        android:text="+380916043618" />
+        android:inputType="phone" />
 
     <EditText
         android:id="@+id/et_code"

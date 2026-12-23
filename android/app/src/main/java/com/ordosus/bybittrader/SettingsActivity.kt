@@ -16,6 +16,7 @@ import java.io.File
  * files dir:
  *   <filesDir>/bybit_credentials.json  {"api_key": "...", "api_secret": "..."}
  *   <filesDir>/agent_secret.txt        (LAN agent shared secret)
+ *   <filesDir>/telegram_phone.txt      (Telegram login phone number)
  *
  * NEVER hardcode these values in source, logs, or any committed file.
  */
@@ -28,6 +29,7 @@ class SettingsActivity : AppCompatActivity() {
         val etKey = findViewById<EditText>(R.id.et_api_key)
         val etSecret = findViewById<EditText>(R.id.et_api_secret)
         val etAgent = findViewById<EditText>(R.id.et_agent_secret)
+        val etTgPhone = findViewById<EditText>(R.id.et_telegram_phone)
 
         // Pre-fill existing values (if any) so the user can edit one field.
         val credFile = File(filesDir, "bybit_credentials.json")
@@ -40,11 +42,19 @@ class SettingsActivity : AppCompatActivity() {
         }
         val agentFile = File(filesDir, "agent_secret.txt")
         if (agentFile.exists()) etAgent.setText(agentFile.readText().trim())
+        val phoneFile = File(filesDir, TelegramWatcher.PHONE_FILE)
+        if (phoneFile.exists()) etTgPhone.setText(phoneFile.readText().trim())
 
         findViewById<Button>(R.id.btn_save).setOnClickListener {
             val key = etKey.text.toString().trim()
             val secret = etSecret.text.toString().trim()
             val agent = etAgent.text.toString().trim()
+            val tgPhone = etTgPhone.text.toString().trim()
+
+            // Write the Telegram phone number first (optional on its own).
+            if (tgPhone.isNotEmpty()) {
+                File(filesDir, TelegramWatcher.PHONE_FILE).writeText(tgPhone)
+            }
 
             if (key.isEmpty() || secret.isEmpty()) {
                 Toast.makeText(this, R.string.msg_need_key_secret, Toast.LENGTH_LONG).show()

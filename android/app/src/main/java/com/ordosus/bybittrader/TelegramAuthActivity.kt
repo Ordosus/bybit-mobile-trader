@@ -52,8 +52,8 @@ class TelegramAuthActivity : AppCompatActivity() {
         etPassword = findViewById(R.id.et_password)
         btnSubmit = findViewById(R.id.btn_submit)
 
-        // Pre-fill the phone number (same default the watcher auto-submits).
-        etPhone.setText(TelegramWatcher.DEFAULT_PHONE)
+        // Pre-fill from the Settings-saved number (empty if not set yet).
+        etPhone.setText(TelegramWatcher.savedPhone(this) ?: "")
 
         watcher = TelegramWatcher.get(this)
         if (!watcher.isRunning) {
