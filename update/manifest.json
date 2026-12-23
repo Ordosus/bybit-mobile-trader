@@ -1,11 +1,11 @@
 {
-  "version": 2,
-  "updated": "2026-12-23T03:05:00+02:00",
+  "version": 3,
+  "updated": "2026-12-23T03:25:00+02:00",
   "min_app_version": 1,
   "components": {
-    "android_app": { "version": 2, "artifact": "android/app-debug.apk", "sha256": "aec94f8c3a38bc834c8fde68180f491cd780618aa303997e88b413dda2d3ef1a" },
+    "android_app": { "version": 3, "artifact": "android/app-debug.apk", "sha256": "" },
     "trader_engine": { "version": 1, "paths": ["src/bybit/", "src/telegram/"] },
     "scripts": { "version": 1, "paths": ["scripts/"] }
   },
-  "notes": "Phone agent compares this manifest version against its installed version; on mismatch it downloads and installs listed components. sha256 must be filled per release before publishing."
+  "notes": "Phone agent compares this manifest version against its installed version; on supervisor signal (LAN action \"update\") it downloads and installs listed components. sha256 is auto-filled by CI after each build ([skip ci] commit) — never edit manifests by hand on the phone side."
 }

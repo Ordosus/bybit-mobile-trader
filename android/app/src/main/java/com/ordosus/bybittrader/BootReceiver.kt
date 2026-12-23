@@ -6,8 +6,8 @@ import android.content.Intent
 
 /**
  * Starts the foreground agent service after the phone boots, so the LAN
- * agent (port 18501) and the 15-minute update poll are back without the
- * user opening the app.
+ * agent (port 18501) and the Telegram watcher are back without the user
+ * opening the app.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

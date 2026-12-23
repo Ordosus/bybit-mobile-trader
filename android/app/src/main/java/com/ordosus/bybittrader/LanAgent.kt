@@ -16,8 +16,11 @@ import java.net.Socket
  *
  *   POST http://<phone-ip>:18501/command
  *   Header: X-Agent-Secret: <shared secret>
- *   Body:   {"action": "ping" | "status" | "update_now" | "restart_engine" |
+ *   Body:   {"action": "ping" | "status" | "update" | "update_now" | "restart_engine" |
  *            "start_engine" | "stop_engine" | "engine_status" | "signal"}
+ *
+ * "update" (alias "update_now") is the supervisor's custom update signal:
+ * the phone runs ONE manifest check on demand (no autonomous polling).
  *
  * "signal" carries {"action":"signal","signal":{...parsed signal...}} or
  * {"action":"signal","text":"<raw channel post>"}; the engine queues it and
@@ -138,10 +141,12 @@ class LanAgent(private val ctx: Context) {
         val action = try { JSONObject(body).optString("action") } catch (_: Exception) { "" }
         return when (action) {
             "ping" -> """{"ok": true, "action": "ping", "ts": ${System.currentTimeMillis()}}"""
-            "update_now" -> {
-                // Trigger immediate update check on a background thread; report acceptance.
+            "update", "update_now" -> {
+                // Supervisor-triggered update signal: run ONE manifest check on a
+                // background thread (the phone never polls autonomously). Report
+                // acceptance; the outcome arrives as an install notification.
                 Thread { updateManager.pollNow() }.apply { isDaemon = true; start() }
-                """{"ok": true, "action": "update_now", "message": "update check scheduled"}"""
+                """{"ok": true, "action": "$action", "message": "update check scheduled"}"""
             }
             "restart_engine" -> {
                 if (EngineController.isRunning(ctx)) {

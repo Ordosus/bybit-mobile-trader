@@ -1,6 +1,8 @@
 # send-command.ps1 — supervisor-side tool: send a command to the phone's LAN agent.
 # Usage: .\send-command.ps1 -PhoneIp <ip> [-Action <action>]
-# Actions: update_now | status | restart_engine | ping
+# Actions: update | update_now | status | engine_status | start_engine | stop_engine | restart_engine | signal | ping
+# ("update" = supervisor's custom update signal — the phone runs ONE manifest
+#  check on demand; it never polls GitHub on its own.)
 param(
     [Parameter(Mandatory = $true)]  [string]$PhoneIp,
     [string]$Action = "status",

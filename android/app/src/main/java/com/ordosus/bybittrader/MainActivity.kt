@@ -27,7 +27,7 @@ import java.util.Locale
  *
  * Background polling: a plain Handler loop on the main looper —
  * 60 s cadence while the screen is visible, 300 s while paused (battery).
- * The LAN agent + 15-min update poll keep running independently in
+ * The LAN agent + Telegram watcher keep running independently in
  * NotificationService (foreground service).
  */
 class MainActivity : AppCompatActivity() {

@@ -10,9 +10,11 @@ import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 
 /**
- * Foreground service that keeps the LAN agent and the 15-minute update poll
+ * Foreground service that keeps the LAN agent (and the Telegram watcher)
  * alive even when the screen is off (Android would otherwise kill background
- * sockets). Uses a persistent low-priority notification.
+ * sockets). Uses a persistent low-priority notification. Updates are NOT
+ * polled autonomously: the PC supervisor signals the agent (action "update")
+ * to fetch a new build on demand — user decision 2026-12-23.
  *
  * Started by MainActivity (on resume) and BootReceiver (BOOT_COMPLETED).
  */
@@ -25,7 +27,6 @@ class NotificationService : Service() {
 
     private var lanAgent: LanAgent? = null
     private var updateManager: UpdateManager? = null
-    private var updateThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -75,18 +76,8 @@ class NotificationService : Service() {
             android.util.Log.w("NotificationService", "telegram watcher start failed: ${e.message}")
         }
 
-        // Update polling loop: every 15 minutes.
-        updateThread = Thread({
-            while (!Thread.currentThread().isInterrupted) {
-                try {
-                    um.pollNow()
-                    Thread.sleep(UpdateManager.POLL_INTERVAL_MS)
-                } catch (_: InterruptedException) { break }
-                catch (_: Exception) {
-                    try { Thread.sleep(60_000) } catch (_: InterruptedException) { break }
-                }
-            }
-        }, "update-poll").apply { isDaemon = true; start() }
+        // No autonomous update polling: the PC supervisor triggers checks via
+        // the LAN agent ("update" action) — battery-friendly by design.
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -96,7 +87,6 @@ class NotificationService : Service() {
 
     override fun onDestroy() {
         lanAgent?.stop()
-        updateThread?.interrupt()
         // Release the TDLib client so the DB lock frees up cleanly.
         try { TelegramWatcher.get(applicationContext).stop() } catch (_: Exception) { }
         super.onDestroy()
@@ -114,7 +104,7 @@ class NotificationService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_more)
             .setContentTitle("Bybit Trader agent")
-            .setContentText("LAN agent on port 18501, update checks every 15 min$engineState")
+            .setContentText("LAN agent on port 18501 - updates arrive on supervisor signal$engineState")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()

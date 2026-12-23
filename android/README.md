@@ -1,13 +1,15 @@
 # Bybit Trader — Android app
 
-Kotlin, classic Views/XML (no Compose), one `:app` module. `minSdk 24`
-(Android 7+) — covers the Tecno Spark 5 Pro (Android 10). Package:
+Kotlin, classic Views/XML (no Compose), one `:app` module. `minSdk 26`
+(Android 8+) — covers the Tecno Spark 5 Pro (Android 10). Package:
 `com.ordosus.bybittrader`.
 
-The phone is primarily a **stats + management + updater client**. The full
-signal-driven trading engine remains the Python `auto_trader.py` on the PC;
-the app optionally runs a minimal local engine loop (see
-`EngineController.kt`).
+The phone runs the **full trading stack natively**: a Kotlin port of
+`auto_trader.py` (DCA limits, TP ladder, fee-adjusted break-even — see
+`TradingEngine.kt` / `EngineController.kt`) plus a standalone Telegram
+channel watcher via TDLib (`TelegramWatcher.kt`, prebuilt AAR). It is a
+self-contained background agent; the PC supervisor reaches it over the LAN
+for updates, status and engine control.
 
 ## Components
 
@@ -15,24 +17,31 @@ the app optionally runs a minimal local engine loop (see
 |---|---|
 | `BybitClient.kt` | Bybit V5 REST client. Mirrors the protocol of `src/bybit/bybit.py` (pybit against `https://api.bybit.com`): HMAC-SHA256 over `timestamp + api_key + "&" + query + body`, headers `X-bapi-timestamp/apikey/signature`. Methods: wallet balance, positions, ticker price, trading-stop (SL/TP), order create (market/limit, reduceOnly), cancel. |
 | `MainActivity.kt` + layout | Dark dashboard: balance, open positions (symbol/side/qty/entry/PnL), engine status, last-updated. Buttons: Refresh, Start/Stop engine, Settings (top-right menu). Polls every **60 s while visible, 300 s while paused**. Red "Update available — tap to install" banner when an update APK is waiting. |
-| `UpdateManager.kt` | Polls `update/manifest.json` on GitHub raw every **15 min** (and on demand). Newer `android_app` version → resolves the GitHub release `v<version>`, downloads the artifact APK, verifies SHA-256 when the manifest provides one, saves to `<filesDir>/updates/`, posts a notification + shows the banner. `src/` components are mirrored into `<cacheDir>/engine_cache/` via the GitHub contents API. |
-| `LanAgent.kt` | Raw `ServerSocket` HTTP server on **port 18501**. `POST /command` with header `X-Agent-Secret` (compared to `<filesDir>/agent_secret.txt`), JSON body `{"action": ...}`. Actions: `ping`, `status` (wallet/positions/engine), `update_now`, `restart_engine`. JSON responses. |
-| `NotificationService.kt` | Foreground service (persistent low-priority notification) keeping LanAgent + the update poll alive when the screen is off. `START_STICKY`. |
+| `UpdateManager.kt` | Runs ONE manifest check **on demand only** — when the supervisor sends the LAN `update` signal or the user taps Refresh (no autonomous polling). Newer `android_app` version → resolves the GitHub release `v<version>`, downloads the APK, verifies SHA-256 (CI auto-fills it into the manifest), saves to `<filesDir>/updates/`, posts a notification + shows the banner. |
+| `LanAgent.kt` | Raw `ServerSocket` HTTP server on **port 18501**. `POST /command` with header `X-Agent-Secret` (compared to `<filesDir>/agent_secret.txt`), JSON body `{"action": ...}`. Actions: `ping`, `status` / `engine_status` (wallet/positions/engine), `update` (alias `update_now` — the supervisor's custom update signal), `start_engine`, `stop_engine`, `restart_engine`, `signal` (PC watcher can forward raw channel posts). JSON responses. |
+| `NotificationService.kt` | Foreground service (persistent low-priority notification) keeping LanAgent + the Telegram watcher alive when the screen is off. `START_STICKY`. |
 | `BootReceiver.kt` | Restarts the service on `BOOT_COMPLETED`. |
 | `SettingsActivity.kt` | Credentials setup screen (see below). |
-| `.github/workflows/build-android.yml` | On push to `main`: JDK 17, regenerates the Gradle wrapper if missing, `./gradlew assembleDebug`, reads `update/manifest.json`, creates/updates release `v<version>` and attaches the APK. `permissions: contents: write`. |
+| `TelegramWatcher.kt` + `TelegramAuthActivity.kt` + `SignalParser.kt` | Standalone Telegram watcher (TDLib via `io.github.tdlib-android` AAR). One-time interactive login (phone number + confirmation code) from the dashboard menu; session persists in `filesDir/tdlib`. Channel posts are parsed and fed to the engine while it runs. |
+| `.github/workflows/build-android.yml` | On push to `main`: JDK 17, pins a debug signing keystore (generated + committed once, `[skip ci]` — all builds share ONE signature so updates install over an existing app), regenerates the Gradle wrapper if missing, `./gradlew assembleDebug`, reads `update/manifest.json`, creates/updates release `v<version>` with the APK and **auto-commits the manifest sha256** (`[skip ci]`). `permissions: contents: write`. |
 
 ## Installing on the phone
 
-1. First, the APK must be built. Either let GitHub Actions build it
-   (`.github/workflows/build-android.yml`, release `v<manifest version>`,
-   asset `app-debug.apk`) or run `./gradlew assembleDebug` locally.
-2. Transfer the APK to the phone and install:
-   - Settings → Security → **"Install unknown apps"** → allow your file
-     manager / browser / adb, then tap the APK once.
+1. First, the APK must be built. GitHub Actions builds it on every push to
+   `main` (`.github/workflows/build-android.yml` → release
+   `v<manifest version>`, asset `app-debug.apk`). The repo is **public**, so
+   the phone's browser can download the release without any login:
+   `https://github.com/Ordosus/bybit-mobile-trader/releases`
+2. Install on the phone:
+   - Settings → Security → **"Install unknown apps"** → allow your browser
+     (or file manager), then tap the downloaded APK once.
    - Or: `adb install app-debug.apk` from a PC with adb.
 3. Open the app → top-right menu **Settings** → paste the Bybit API key and
-   secret (and the LAN agent secret) → Save.
+   secret (and the LAN agent secret — any random string, shared with the PC)
+   → Save.
+4. One-time Telegram login: menu → **Telegram login / status** → enter the
+   phone number, confirm the code Telegram sends. The session persists
+   across restarts; the watcher needs no further interaction.
 
 ### First run: credentials (IMPORTANT — no hardcoded keys, anywhere)
 
@@ -54,18 +63,18 @@ The phone listens on Wi-Fi port **18501**. From the PC (e.g. the supervisor
 or a helper script):
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://<phone-ip>:18501/command" `
-  -Headers @{"X-Agent-Secret" = (Get-Content agent_secret.txt -Raw)} `
-  -Body '{"action": "update_now"}'
+.\send-command.ps1 -PhoneIp <phone-ip> -Action update   # or: status / ping / ...
 ```
 
-Actions: `ping` (liveness), `status` (JSON wallet/positions/engine),
-`update_now` (immediate manifest check + APK download if newer),
-`restart_engine` (stop + start the local engine loop). Wrong/missing secret →
-`{"ok": false}`. The agent runs inside a foreground service, so it survives
-screen-off, and `BootReceiver` brings it back after reboot.
+Actions: `ping` (liveness), `status` / `engine_status` (JSON wallet/positions/engine),
+`update` (alias `update_now`) — the supervisor's custom update signal: one
+manifest check + APK download if newer, `start_engine` / `stop_engine` /
+`restart_engine`, `signal` (PC watcher can forward raw channel posts).
+Wrong/missing secret → `{"ok": false}`. The agent runs inside a foreground
+service, so it survives screen-off, and `BootReceiver` brings it back after
+reboot.
 
-Find the phone's port IP: Settings → Wi-Fi → Advanced, or
+Find the phone's Wi-Fi IP: Settings → Wi-Fi → network details, or
 `adb shell ip addr show wlan0`.
 
 ### Why an APK update needs one user tap
@@ -81,10 +90,18 @@ pending marker clears.
 ## Update pipeline notes
 
 - `update/manifest.json` holds per-component versions; the phone compares
-  `components.android_app.version` against its stored installed version.
-- The workflow computes the APK SHA-256 and prints it — paste it into the
-  manifest's `android_app.sha256` **before** publishing the release, so the
-  phone can verify downloads.
+  `components.android_app.version` against its stored version.
+- The workflow computes the APK SHA-256 and **auto-commits it into the
+  manifest** (`[skip ci]`), so the phone always verifies against the
+  published build — no manual manifest edits.
+- The supervisor pipeline is `supervisor-lan/trigger-update.ps1`: bump
+  manifest → push → wait for CI green → send the phone the `update` signal.
+  The phone never checks GitHub on its own (battery + supervisor-driven,
+  user decision 2026-12-23).
+- All CI builds are signed with ONE pinned debug keystore
+  (`android/debug.keystore`, committed once by CI): reinstalling an update
+  over an existing install requires identical signatures, and an uninstall
+  would wipe the TDLib session, agent secret and trader state.
 - The Gradle wrapper JAR is not committed (this dev PC has no Gradle/SDK);
   the Actions workflow runs `gradle wrapper --gradle-version 8.7` when
   `gradlew` is missing. To build locally on a machine that has Gradle, run
@@ -94,8 +111,9 @@ pending marker clears.
 
 - Dashboard polling: 60 s visible, 300 s when the screen is off/paused —
   roughly 1/5 the radio wakeups while idle.
-- The foreground service holds only a socket accept + a 15-min poll; both
-  use short-lived HTTP connections (no keep-alive sockets).
+- The foreground service holds only a socket accept (idle, no CPU) + the
+  TDLib Telegram connection (push-based, no polling); update checks happen
+  only on supervisor signal or a manual Refresh tap.
 - The notification is `IMPORTANCE_LOW`, non-heads-up, ongoing.
 - The local engine loop ticks every 30 s and only does work while you
   explicitly press **Start engine**.

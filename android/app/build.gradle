@@ -15,7 +15,25 @@ android {
         versionName "1.0"
     }
 
+    signingConfigs {
+        debug {
+            // Pinned keystore (android/debug.keystore — generated and committed
+            // ONCE by CI on the first build, then reused by every run). All CI
+            // builds share ONE APK signature, which is REQUIRED for
+            // supervisor-pushed updates: Android refuses to reinstall over an
+            // existing install when signatures differ, and uninstalling would
+            // wipe the TDLib session, agent secret and trader state.
+            storeFile file("debug.keystore")
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

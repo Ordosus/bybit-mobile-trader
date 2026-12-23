@@ -15,8 +15,12 @@ import java.security.MessageDigest
 /**
  * Self-update manager.
  *
- * - Polls https://raw.githubusercontent.com/Ordosus/bybit-mobile-trader/main/update/manifest.json
- *   every 15 minutes (plus on demand via LanAgent "update_now" / the Refresh button).
+ * - Checks https://raw.githubusercontent.com/Ordosus/bybit-mobile-trader/main/update/manifest.json
+ *   ON DEMAND only: when the PC supervisor sends the LAN "update" signal
+ *   (LanAgent action "update"/"update_now") or the user taps the in-app
+ *   Refresh button. No autonomous polling (user decision 2026-12-23:
+ *   updates are supervisor-dependent). The repo is public, so anonymous
+ *   manifest/release checks from the phone work without a token.
  * - Compares manifest components.android_app.version against the installed
  *   version stored in SharedPreferences ("update" prefs, key "app_version").
  * - When a newer version exists:
@@ -37,7 +41,6 @@ class UpdateManager(private val ctx: Context) {
         const val MANIFEST_URL =
             "https://raw.githubusercontent.com/Ordosus/bybit-mobile-trader/main/update/manifest.json"
         const val REPO_API = "https://api.github.com/repos/Ordosus/bybit-mobile-trader"
-        const val POLL_INTERVAL_MS = 15 * 60 * 1000L
         private const val PREFS = "update"
         private const val KEY_APP_VERSION = "app_version"
         private const val KEY_PENDING_APK = "pending_apk_path"
@@ -47,7 +50,7 @@ class UpdateManager(private val ctx: Context) {
 
     private val prefs by lazy { ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
-    /** Called from NotificationService on a fixed 15-minute cadence. */
+    /** One manifest check + download-if-newer (supervisor signal or Refresh tap). */
     fun pollNow() {
         try {
             val manifest = fetchJson(MANIFEST_URL)
@@ -164,7 +167,13 @@ class UpdateManager(private val ctx: Context) {
             }
         }
 
-        prefs.edit().putString(KEY_PENDING_APK, target.absolutePath).commit()
+        // Record this version as handled so later supervisor signals don't
+        // re-download the same APK (the install itself is user-tapped and
+        // cannot be observed directly; the manifest comparison is the guard).
+        prefs.edit()
+            .putString(KEY_PENDING_APK, target.absolutePath)
+            .putInt(KEY_APP_VERSION, version)
+            .commit()
         postUpdateNotification(version, target.name)
     }
 
