@@ -95,7 +95,11 @@ class TelegramAuthActivity : AppCompatActivity() {
             }
         }
 
+        // Draw once, then keep redrawing so the field follows the auth state
+        // (phone -> code -> 2FA password). Without this the screen never
+        // updates after the phone number is submitted.
         renderState()
+        handler.postDelayed(refresh, 700L)
     }
 
     override fun onDestroy() {

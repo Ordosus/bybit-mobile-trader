@@ -1,12 +1,12 @@
 {
-  "version": 4,
-  "updated": "2026-12-23T04:10:00+02:00",
+  "version": 5,
+  "updated": "2026-12-23T13:10:00+02:00",
   "min_app_version": 1,
   "components": {
     "android_app": {
-      "version": 4,
+      "version": 5,
       "artifact": "android/app-debug.apk",
-      "sha256": "6e31658d9230abf14066cc3e306b5fcebfadc6576ecfad16cd3fa96a369e29fa"
+      "sha256": ""
     },
     "trader_engine": {
       "version": 1,
