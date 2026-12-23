@@ -77,13 +77,19 @@ class TelegramWatcher(private val ctx: Context) {
         /** The watched signals channel (same id as scan_signals.py CHANNEL_ID). */
         const val CHANNEL_ID = 1633253042L
 
-        /** Settings-screen field that stores the login phone number. */
+        /** File that stores the login phone number submitted on the auth screen. */
         const val PHONE_FILE = "telegram_phone.txt"
 
-        /** Saved Telegram phone number (set in Settings), or null if unset. */
+        /** Saved Telegram phone number (submitted at auth), or null if unset. */
         fun savedPhone(context: Context): String? {
             val f = File(context.filesDir, PHONE_FILE)
             return if (f.exists()) f.readText().trim().ifEmpty { null } else null
+        }
+
+        /** Persist the phone number submitted on the auth screen (survives
+         *  restarts; the watcher auto-submits it on the next start). */
+        fun savePhone(context: Context, phone: String) {
+            File(context.filesDir, PHONE_FILE).writeText(phone)
         }
 
         private const val TAG = "TelegramWatcher"
@@ -115,8 +121,8 @@ class TelegramWatcher(private val ctx: Context) {
     /**
      * Create the TDLib client and start collecting updates. Idempotent.
      * Auth starts at the first UpdateAuthorizationState (WaitPhoneNumber):
-     * if a phone number was saved in Settings it is submitted automatically,
-     * otherwise the UI asks for one.
+     * if a phone number was persisted at the last auth it is submitted
+     * automatically, otherwise the UI asks for one.
      */
     fun start() {
         if (!running.compareAndSet(false, true)) return

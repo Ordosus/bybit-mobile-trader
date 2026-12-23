@@ -52,7 +52,7 @@ class TelegramAuthActivity : AppCompatActivity() {
         etPassword = findViewById(R.id.et_password)
         btnSubmit = findViewById(R.id.btn_submit)
 
-        // Pre-fill from the Settings-saved number (empty if not set yet).
+        // Pre-fill from the number persisted at the last auth (empty on first run).
         etPhone.setText(TelegramWatcher.savedPhone(this) ?: "")
 
         watcher = TelegramWatcher.get(this)
@@ -67,6 +67,10 @@ class TelegramAuthActivity : AppCompatActivity() {
                     if (phone.isEmpty()) {
                         Toast.makeText(this, "Enter the phone number", Toast.LENGTH_SHORT).show()
                     } else {
+                        // Persist for the watcher's auto-submit on next start
+                        // (the Settings screen no longer carries this field --
+                        // the auth screen is its single home now).
+                        TelegramWatcher.savePhone(this, phone)
                         watcher.submitPhoneNumber(phone)
                     }
                 }
