@@ -69,6 +69,10 @@ class TelegramWatcher(private val ctx: Context) {
     @Volatile
     private var lastId: Long = 0L
 
+    /** Read-only accessor for the LAN agent `watcher_status` diagnostic:
+     *  the newest channel message id the watcher has processed. */
+    fun lastProcessedId(): Long = lastId
+
     companion object {
         // Standard official demo credentials — NOT secrets (same values as the PC-side login.py).
         const val API_ID = 2040

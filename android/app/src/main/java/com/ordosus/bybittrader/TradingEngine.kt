@@ -373,6 +373,25 @@ class TradingEngine(private val ctx: Context) {
         synchronized(pending) { pending.addLast(json) }
     }
 
+    /** Diagnostic snapshot for the LAN agent `engine_diag` action: audit-log
+     *  tail, signal-queue depth, tracked-position count and state-file presence
+     *  -- everything that used to be visible only inside the app's private dir.
+     *  Read-only; safe to call while the engine loop is running. */
+    fun diagJson(): JSONObject {
+        val o = JSONObject()
+        val tail = try {
+            if (tradesLog.exists()) tradesLog.readLines().takeLast(20) else emptyList()
+        } catch (e: Exception) { emptyList() }
+        val arr = JSONArray()
+        tail.forEach { arr.put(it) }
+        o.put("recent_audit_log", arr)
+        o.put("pending_queue", synchronized(pending) { pending.size })
+        o.put("tracked_positions", st.getJSONObject("positions").length())
+        o.put("state_file_exists", stateFile.exists())
+        o.put("ts", System.currentTimeMillis())
+        return o
+    }
+
     private fun drainSignals() {
         val items = synchronized(pending) { val c = pending.toList(); pending.clear(); c }
         for (j in items) {

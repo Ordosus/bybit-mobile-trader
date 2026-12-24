@@ -219,6 +219,53 @@ class LanAgent(private val ctx: Context) {
                         .toString()
                 }
             }
+            "watcher_status" -> {
+                // Telegram watcher chain state -- previously invisible from the
+                // PC (the 2026-12-24 "signal arrived but no position" blind
+                // spot). Reports the shared watcher instance: auth state,
+                // running flag, last error, newest processed message id, and
+                // whether the engine is running (signals are only ingested
+                // while it is). Read-only.
+                try {
+                    val w = TelegramWatcher.get(ctx)
+                    val out = JSONObject()
+                        .put("ok", true)
+                        .put("action", "watcher_status")
+                        .put("auth_state", w.authState.name)
+                        .put("is_running", w.isRunning)
+                        .put("last_error", w.lastError ?: "")
+                        .put("last_id", w.lastProcessedId())
+                        .put("engine_running", EngineController.isRunning(ctx))
+                        .put("ts", System.currentTimeMillis())
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "watcher_status")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "engine_diag" -> {
+                // Engine internals: audit-log tail (entry_placed / signal_error /
+                // record_error / post_* lines), signal-queue depth, tracked
+                // positions, state-file presence. Read-only.
+                try {
+                    val out = JSONObject()
+                        .put("ok", true)
+                        .put("action", "engine_diag")
+                        .put("diag", EngineController.engine(ctx).diagJson())
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "engine_diag")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
             "status" -> {
                 try {
                     val client = BybitClient(ctx)
