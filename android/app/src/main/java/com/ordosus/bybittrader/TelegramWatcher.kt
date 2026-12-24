@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.drinkless.tdlib.TdApi
 import org.json.JSONObject
@@ -65,6 +66,10 @@ class TelegramWatcher(private val ctx: Context) {
     private var scope: CoroutineScope? = null
     private var client: TdClient? = null
 
+    /** True once the delayed baseline retry has been scheduled for this start
+     *  (v12: re-fetch the channel baseline when the first one came up empty). */
+    private var baselineRetryScheduled = false
+
     /** Newest processed message id; kept in sync with telegram_state.json. */
     @Volatile
     private var lastId: Long = 0L
@@ -72,6 +77,67 @@ class TelegramWatcher(private val ctx: Context) {
     /** Read-only accessor for the LAN agent `watcher_status` diagnostic:
      *  the newest channel message id the watcher has processed. */
     fun lastProcessedId(): Long = lastId
+
+    /** Total TDLib updates received since start (v12: answers "is the update
+     *  stream alive at all?" from the PC -- last_id=0 with a non-zero counter
+     *  means updates flow but none is a channel message; 0 means the stream
+     *  itself is dead). */
+    @Volatile
+    private var updatesReceived: Long = 0L
+
+    /** Epoch seconds of the newest update seen (0 = none yet). */
+    @Volatile
+    private var lastUpdateTs: Long = 0L
+
+    /** Simple name of the newest update type (diagnostic). */
+    @Volatile
+    private var lastUpdateType: String = ""
+
+    /** Read-only stats for the LAN `watcher_status` / `watcher_probe` actions. */
+    fun statsJson(): JSONObject {
+        val o = JSONObject()
+        o.put("updates_received", updatesReceived)
+        o.put("last_update_ts", lastUpdateTs)
+        o.put("last_update_type", lastUpdateType)
+        return o
+    }
+
+    /**
+     * LAN diagnostic (v12 `watcher_probe`): live-test that TDLib can see the
+     * watched channel RIGHT NOW. ensureBaseline gives up permanently when the
+     * first history fetch comes back empty (TDLib may not have synced the
+     * channel at the first Ready), and UpdateNewMessage only arrives for chats
+     * TDLib knows -- so a last_id=0 watcher was indistinguishable from a dead
+     * stream. Fetches the newest channel messages and reports the outcome;
+     * blocking call with a hard 15 s cap (diagnostics are rare, never on the
+     * trading path).
+     */
+    fun probeChannel(): JSONObject {
+        val c = client ?: return JSONObject()
+            .put("ok", false).put("error", "watcher not started")
+        val out = JSONObject()
+            .put("auth_state", authState.name)
+            .put("channel_id", CHANNEL_ID)
+            .put("last_id", lastId)
+            .put("updates_received", updatesReceived)
+            .put("last_update_ts", lastUpdateTs)
+            .put("last_update_type", lastUpdateType)
+        try {
+            val result = kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeout(15_000L) {
+                    c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 5, false))
+                }
+            }
+            val msgs = result.messages
+            out.put("ok", true)
+            out.put("history_msg_count", msgs?.size ?: 0)
+            if (msgs != null && msgs.isNotEmpty()) out.put("newest_id", msgs.maxOf { it.id })
+        } catch (e: Exception) {
+            out.put("ok", false)
+            out.put("error", "${e.javaClass.simpleName}: ${e.message}")
+        }
+        return out
+    }
 
     companion object {
         // Standard official demo credentials — NOT secrets (same values as the PC-side login.py).
@@ -242,6 +308,9 @@ class TelegramWatcher(private val ctx: Context) {
     private suspend fun collectUpdates() {
         val c = client ?: return
         c.updates.collect { update ->
+            updatesReceived++
+            lastUpdateTs = Instant.now().epochSecond
+            lastUpdateType = update.javaClass.simpleName
             when (update) {
                 is TdApi.UpdateAuthorizationState -> handleAuthState(c, update.authorizationState)
                 is TdApi.UpdateNewMessage -> handleNewMessage(update.message)
@@ -271,6 +340,20 @@ class TelegramWatcher(private val ctx: Context) {
             is TdApi.AuthorizationStateReady -> {
                 authState = AuthState.READY
                 ensureBaseline(c)
+                // TDLib may reach Ready before it has synced the channel: the
+                // baseline fetch then comes back empty and last_id stays 0.
+                // Retry once after 15 s so a fresh install does not sit on
+                // last_id=0 forever (the ARKM signal-loss root cause).
+                if (lastId == 0L && !baselineRetryScheduled) {
+                    baselineRetryScheduled = true
+                    val s = scope ?: return
+                    s.launch {
+                        try {
+                            delay(15_000)
+                            ensureBaseline(c)
+                        } catch (_: Exception) { }
+                    }
+                }
             }
             is TdApi.AuthorizationStateClosing,
             is TdApi.AuthorizationStateClosed,
@@ -292,7 +375,11 @@ class TelegramWatcher(private val ctx: Context) {
      */
     private suspend fun ensureBaseline(c: TdClient) {
         val stateFile = File(ctx.filesDir, "telegram_state.json")
-        if (stateFile.exists()) return // baseline already stored in a previous run
+        // A stored baseline only counts if it is non-zero: an empty first fetch
+        // (TDLib not synced yet at the first Ready) used to leave last_id=0
+        // with the file present, and the file then blocked every later retry
+        // -- the ARKM signal was missed this way (2026-12-24).
+        if (stateFile.exists() && readLastId() > 0L) return
         try {
             val result = c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 100, false))
             val msgs = result.messages

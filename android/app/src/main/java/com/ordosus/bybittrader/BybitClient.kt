@@ -244,15 +244,20 @@ class BybitClient(private val ctx: Context) {
         return out
     }
 
-    /** POST /v5/position/switch-leverage — best-effort only: agent permissions
-     *  reject every value on this account (ErrCode 10001), exactly as the PC
-     *  trader observes; the engine sizes around the failure. */
+    /** POST /v5/position/set-leverage — the old build called
+     *  /v5/position/switch-leverage, which does not exist in V5 (HTTP 404
+     *  with an EMPTY body, read back as "nothing to parse" and misread as
+     *  "the account rejects leverage"). set-leverage with category +
+     *  buy/sell leverage WORKS on this account (proven from the PC against
+     *  the same key, 2026-12-24: ARKMUSDT 5x, retCode 0). Still best-effort:
+     *  engine sizing does not gate on the result. */
     fun setLeverage(symbol: String, leverage: String): JSONObject {
         val body = JSONObject()
         body.put("category", CATEGORY)
         body.put("symbol", symbol)
-        body.put("leverage", leverage)
+        body.put("buyLeverage", leverage)
+        body.put("sellLeverage", leverage)
         body.put("positionIdx", 0)
-        return request("POST", "/v5/position/switch-leverage", null, body)
+        return request("POST", "/v5/position/set-leverage", null, body)
     }
 }

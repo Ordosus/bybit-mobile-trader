@@ -248,6 +248,17 @@ class TradingEngine(private val ctx: Context) {
         }
     }
 
+    /** Read dca_order_id tolerantly: the field is stored as JSONObject.NULL
+     *  when unset, and some Android org.json builds read that back through
+     *  optString() as the literal string "null" -- which used to make the
+     *  manage loop re-place a DCA order EVERY tick (2026-12-24 duplicate
+     *  orders). Treat null / "" / "null" all as "no order armed". */
+    private fun dcaIdOf(p: JSONObject): String {
+        if (p.isNull("dca_order_id")) return ""
+        val s = p.optString("dca_order_id", "")
+        return if (s.isEmpty() || s == "null") "" else s
+    }
+
     /** Result of an order attempt — the Python reads retCode from the response
      *  dict; the Kotlin client throws on retCode != 0, so wrap it. */
     private data class OrderResult(val ok: Boolean, val orderId: String?, val retCode: Int, val msg: String)
@@ -258,16 +269,23 @@ class TradingEngine(private val ctx: Context) {
     ): OrderResult {
         try {
             val r = client.placeOrder(sym, side, orderType, qty, price, reduceOnly, timeInForce)
-            val id = r.optJSONObject("result")?.optString("orderId", "") ?: ""
+            // request() already returns the UNWRAPPED `result` object, so the
+            // orderId sits directly on `r`. The old double-unwrap
+            // (r.optJSONObject("result")) always read null, so every order
+            // Bybit ACCEPTED came back as "failed with no id" -- root cause of
+            // the DCA re-arm loop, the empty tp_ids and the phantom
+            // dca_limit_failed on correctly placed orders (2026-12-24 ARKM).
+            val id = r.optString("orderId", "")
             return OrderResult(true, if (id.isEmpty()) null else id, 0, "")
         } catch (e: Exception) {
             return OrderResult(false, null, -1, e.message ?: "unknown")
         }
     }
 
-    /** Best-effort leverage set (auto_trader.py set_leverage_try): this
-     *  account's API rejects every value (ErrCode 10001), on failure sizing
-     *  falls back to the un-multiplied rule. */
+    /** Best-effort leverage set (auto_trader.py set_leverage_try): v12 calls
+     *  the correct /v5/position/set-leverage endpoint (the old build hit the
+     *  non-existent switch-leverage -> empty-body 404, misread as "account
+     *  rejects leverage"); failure is logged, never gates sizing. */
     private fun setLeverageTry(sym: String): Boolean {
         try {
             client.setLeverage(sym, fmtNum(LEVERAGE))
@@ -672,8 +690,9 @@ class TradingEngine(private val ctx: Context) {
         val bal = walletBalance()
         // Sizing (user rule 2026-12-24): budget = max(10% of balance, 5 USDT) BEFORE
         // leverage; notional = budget x LEVERAGE (5x). Leverage is applied
-        // unconditionally: the account rejects API set_leverage (ErrCode 10001),
-        // per-symbol leverage is set in the Bybit UI, and sizing must reflect it.
+        // unconditionally; setLeverageTry is best-effort and never gates sizing
+        // (the old "account rejects API leverage" reading was a wrong-endpoint
+        // 404 -- fixed in v12 -- but sizing must not depend on it either way).
         setLeverageTry(sym) // best-effort; result does not affect sizing
         val notional = maxOf(bal * SIZE_FRACTION, 5.0) * LEVERAGE
         val coin = notional / price
@@ -846,7 +865,7 @@ class TradingEngine(private val ctx: Context) {
                 // new size and log any targets already crossed.
                 val exAvg = positionAvgPrice(sym)
                 if (exAvg != null) p.put("avg_px", exAvg)
-                val dcaOrderId = p.optString("dca_order_id", "")
+                val dcaOrderId = dcaIdOf(p)
                 if (dcaOrderId.isNotEmpty() && kotlin.math.abs(pos) > kotlin.math.abs(oldQty)) {
                     p.put("dca_done", true)
                     p.put("dca_order_id", JSONObject.NULL)
@@ -879,7 +898,7 @@ class TradingEngine(private val ctx: Context) {
             if (!p.isNull("dca_px") && !dcaDone) {
                 val dcaPx = p.optDouble("dca_px", 0.0)
                 val side = p.optString("side")
-                val dcaOrderId = p.optString("dca_order_id", "")
+                val dcaOrderId = dcaIdOf(p)
                 if (dcaOrderId.isNotEmpty()) {
                     val openIds = openOrderIds(sym)
                     if (!openIds.contains(dcaOrderId)) {
@@ -904,7 +923,11 @@ class TradingEngine(private val ctx: Context) {
                         // DCA add = 100% of initial position
                         val qtyStep = qtyStepOf(sym)
                         val contracts = floorToStep(p.optDouble("init_qty", 0.0), qtyStep)
-                        if (contracts >= 1.0) {
+                        // guard must be lot-step based, not ">= 1 token": BTC-class
+                        // positions (lot step 0.001) could never fire a market DCA
+                        // add -- the same stale guard v10 fixed on the entry path
+                        // (BTC DCA at 44000 was silently dead).
+                        if (contracts >= qtyStep) {
                             val r = placeOrderSafe(sym, if (side == "LONG") "Buy" else "Sell",
                                 "Market", fmtNum(contracts), null, false)
                             log("dca_added", "symbol" to sym, "qty" to contracts, "retCode" to r.retCode)
@@ -953,7 +976,7 @@ class TradingEngine(private val ctx: Context) {
                     val rc = setProtect(sym, bePx, far)
                     if (rc == 0) {
                         p.put("be_done", true)
-                        val dcaOrderId = p.optString("dca_order_id", "")
+                        val dcaOrderId = dcaIdOf(p)
                         if (dcaOrderId.isNotEmpty()) {
                             try {
                                 client.cancelOrder(sym, dcaOrderId)

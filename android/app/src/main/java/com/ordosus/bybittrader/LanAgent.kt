@@ -18,7 +18,7 @@ import java.net.Socket
  *   Header: X-Agent-Secret: <shared secret>
  *   Body:   {"action": "ping" | "status" | "update" | "update_now" | "restart_engine" |
  *            "start_engine" | "stop_engine" | "engine_status" | "signal" |
- *            "watcher_status" | "engine_diag" | "app_version" |
+ *            "watcher_status" | "watcher_probe" | "engine_diag" | "app_version" |
  *            "place_order" | "cancel_order" | "orders"}
  *
  * "update" (alias "update_now") is the supervisor's custom update signal:
@@ -230,6 +230,7 @@ class LanAgent(private val ctx: Context) {
                 // while it is). Read-only.
                 try {
                     val w = TelegramWatcher.get(ctx)
+                    val stats = w.statsJson()
                     val out = JSONObject()
                         .put("ok", true)
                         .put("action", "watcher_status")
@@ -237,6 +238,9 @@ class LanAgent(private val ctx: Context) {
                         .put("is_running", w.isRunning)
                         .put("last_error", w.lastError ?: "")
                         .put("last_id", w.lastProcessedId())
+                        .put("updates_received", stats.optLong("updates_received", 0L))
+                        .put("last_update_ts", stats.optLong("last_update_ts", 0L))
+                        .put("last_update_type", stats.optString("last_update_type", ""))
                         .put("engine_running", EngineController.isRunning(ctx))
                         .put("ts", System.currentTimeMillis())
                     return out.toString()
@@ -245,6 +249,27 @@ class LanAgent(private val ctx: Context) {
                     return JSONObject()
                         .put("ok", false)
                         .put("action", "watcher_status")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "watcher_probe" -> {
+                // v12 live diagnostic: ask TDLib for the newest messages of the
+                // watched channel RIGHT NOW. ok + history_msg_count > 0 proves
+                // the TDLib->channel chain is alive (then last_id=0 is purely a
+                // baseline bug); an error or empty history proves TDLib cannot
+                // see the channel at all (session/subscription issue). Blocking
+                // with a 15 s cap -- diagnostics only, never the trading path.
+                try {
+                    val out = TelegramWatcher.get(ctx).probeChannel()
+                    out.put("action", "watcher_probe")
+                    out.put("ts", System.currentTimeMillis())
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    JSONObject()
+                        .put("ok", false)
+                        .put("action", "watcher_probe")
                         .put("error", msg)
                         .toString()
                 }
