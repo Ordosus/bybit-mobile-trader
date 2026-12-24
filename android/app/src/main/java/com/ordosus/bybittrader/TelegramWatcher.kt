@@ -78,6 +78,19 @@ class TelegramWatcher(private val ctx: Context) {
      *  the newest channel message id the watcher has processed. */
     fun lastProcessedId(): Long = lastId
 
+    /**
+     * v14: re-run the baseline after the invite link arrives late (e.g. the
+     * LAN `set_channel_invite` fired while the watcher is already Ready --
+     * the one-shot Ready + 15 s retry has been consumed by then). No-op
+     * unless auth is Ready; ensureBaseline itself no-ops once a non-zero
+     * baseline is stored.
+     */
+    fun rebaseline() {
+        val c = client ?: return
+        if (authState != AuthState.READY) return
+        launchSend(c) { ensureBaseline(c) }
+    }
+
     /** Total TDLib updates received since start (v12: answers "is the update
      *  stream alive at all?" from the PC -- last_id=0 with a non-zero counter
      *  means updates flow but none is a channel message; 0 means the stream
@@ -122,13 +135,14 @@ class TelegramWatcher(private val ctx: Context) {
             .put("updates_received", updatesReceived)
             .put("last_update_ts", lastUpdateTs)
             .put("last_update_type", lastUpdateType)
+            .put("invite_configured", savedInvite(ctx) != null)
         try {
             val result = kotlinx.coroutines.runBlocking {
                 kotlinx.coroutines.withTimeout(15_000L) {
-                    // Materialize the chat first (see ensureBaseline): a cold
-                    // cache makes GetChatHistory fail with "Chat not found",
-                    // and the GetChat doubles as a live connectivity test.
-                    c.send(TdApi.GetChat(CHANNEL_ID))
+                    // Materialize first (GetChat fast path, invite-import
+                    // fallback); a cold cache makes GetChatHistory fail with
+                    // "Chat not found" until the channel is known.
+                    materializeChannel(c)
                     c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 5, false))
                 }
             }
@@ -153,6 +167,20 @@ class TelegramWatcher(private val ctx: Context) {
 
         /** File that stores the login phone number submitted on the auth screen. */
         const val PHONE_FILE = "telegram_phone.txt"
+
+        /** File that stores the channel invite link (Settings field, v14). */
+        const val INVITE_FILE = "channel_invite.txt"
+
+        /** Saved channel invite link, or null if unset. */
+        fun savedInvite(context: Context): String? {
+            val f = File(context.filesDir, INVITE_FILE)
+            return if (f.exists()) f.readText().trim().ifEmpty { null } else null
+        }
+
+        /** Persist the channel invite link (Settings save / LAN set_channel_invite). */
+        fun saveInvite(context: Context, link: String) {
+            File(context.filesDir, INVITE_FILE).writeText(link)
+        }
 
         /** Saved Telegram phone number (submitted at auth), or null if unset. */
         fun savedPhone(context: Context): String? {
@@ -373,6 +401,28 @@ class TelegramWatcher(private val ctx: Context) {
     }
 
     /**
+     * v14: materialize the watched channel so GetChatHistory / UpdateNewMessage
+     * can work. GetChat is the fast path (works once TDLib has synced the
+     * chat). When it fails, fall back to the saved invite link: the channel
+     * is PRIVATE (no username), so a fresh install's TDLib session never sees
+     * it until the invite is imported -- on the 2026-12-24 install this left
+     * "Chat not found" forever even after the v13 GetChat fix (GetChat only
+     * reads the LOCAL cache; it cannot fetch an unknown chat from the
+     * server). ImportTelegramInviteLink materializes the chat from the
+     * server and returns it even when the account is already a member.
+     */
+    private suspend fun materializeChannel(c: TdClient) {
+        try {
+            c.send(TdApi.GetChat(CHANNEL_ID))
+        } catch (e: Exception) {
+            val link = savedInvite(ctx) ?: throw e // nothing configured to fix it
+            Log.i(TAG, "GetChat failed (${e.message}); importing channel invite")
+            c.send(TdApi.ImportTelegramInviteLink(link))
+            c.send(TdApi.GetChat(CHANNEL_ID)) // rethrows if the import did not stick
+        }
+    }
+
+    /**
      * First transition to Ready with no stored baseline: fetch recent channel
      * history and store the newest message id, so historical posts are never
      * traded on. Mirrors scan_signals.py --init.
@@ -385,15 +435,11 @@ class TelegramWatcher(private val ctx: Context) {
         // -- the ARKM signal was missed this way (2026-12-24).
         if (stateFile.exists() && readLastId() > 0L) return
         try {
-            // v13: materialize the channel BEFORE reading its history. A fresh
-            // TDLib session has no cached chat object, so GetChatHistory fails
-            // with "Chat not found" until the channel syncs from the server --
-            // on the 2026-12-24 fresh install that left last_id at 0 forever
-            // and no channel updates were ever seen. GetChat forces the fetch
-            // and is idempotent; it also unblocks UpdateNewMessage for this
-            // chat.
-            val chat = c.send(TdApi.GetChat(CHANNEL_ID))
-            Log.i(TAG, "baseline: channel materialized (id=${chat.id})")
+            // v13/v14: materialize the channel BEFORE reading its history
+            // (GetChat fast path, invite-link import fallback -- see
+            // materializeChannel). A cold cache used to leave last_id at 0
+            // forever and no channel updates were ever seen.
+            materializeChannel(c)
             val result = c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 100, false))
             val msgs = result.messages
             if (msgs != null && msgs.isNotEmpty()) {

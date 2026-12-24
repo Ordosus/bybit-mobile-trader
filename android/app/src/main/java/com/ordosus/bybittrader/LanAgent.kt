@@ -20,7 +20,7 @@ import java.net.Socket
  *            "start_engine" | "stop_engine" | "engine_status" | "signal" |
  *            "watcher_status" | "watcher_probe" | "engine_diag" | "app_version" |
  *            "place_order" | "cancel_order" | "orders" | "set_stop" |
- *            "adopt_positions"}
+ *            "adopt_positions" | "set_channel_invite"}
  *
  * "update" (alias "update_now") is the supervisor's custom update signal:
  * the phone runs ONE manifest check on demand (no autonomous polling).
@@ -432,6 +432,28 @@ class LanAgent(private val ctx: Context) {
                         .put("action", "adopt_positions")
                         .put("error", msg)
                         .toString()
+                }
+            }
+            "set_channel_invite" -> {
+                // v14: store the channel invite link so the watcher can
+                // materialize the PRIVATE signals channel on a fresh TDLib
+                // session (GetChat alone cannot fetch an unknown chat).
+                // Body: {"link": "https://t.me/+..."} -- saved to
+                // filesDir/channel_invite.txt, used by the next baseline run.
+                val req = JSONObject(body)
+                val link = req.optString("link")
+                return if (link.isBlank()) {
+                    JSONObject().put("ok", false).put("action", "set_channel_invite")
+                        .put("error", "missing 'link'").toString()
+                } else {
+                    TelegramWatcher.saveInvite(ctx, link)
+                    // The watcher is likely already Ready with last_id=0 and
+                    // its one-shot retry consumed -- re-run the baseline now
+                    // so the channel materializes without waiting for a
+                    // restart.
+                    TelegramWatcher.get(ctx).rebaseline()
+                    JSONObject().put("ok", true).put("action", "set_channel_invite")
+                        .put("link_set", true).put("rebaseline_scheduled", true).toString()
                 }
             }
             else -> """{"ok": false, "action": "$action", "error": "unknown action"}"""

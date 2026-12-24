@@ -35,6 +35,7 @@ class SettingsActivity : AppCompatActivity() {
         val etKey = findViewById<EditText>(R.id.et_api_key)
         val etSecret = findViewById<EditText>(R.id.et_api_secret)
         val etAgent = findViewById<EditText>(R.id.et_agent_secret)
+        val etInvite = findViewById<EditText>(R.id.et_channel_invite)
 
         // Pre-fill existing values (if any) so the user can edit one field.
         val credFile = File(filesDir, "bybit_credentials.json")
@@ -47,6 +48,8 @@ class SettingsActivity : AppCompatActivity() {
         }
         val agentFile = File(filesDir, "agent_secret.txt")
         if (agentFile.exists()) etAgent.setText(agentFile.readText().trim())
+        val inviteFile = File(filesDir, "channel_invite.txt")
+        if (inviteFile.exists()) etInvite.setText(inviteFile.readText().trim())
 
         // Version display (user request 2026-12-24): versionName + versionCode
         // from the package manager -- versionCode is manifest-driven
@@ -63,9 +66,19 @@ class SettingsActivity : AppCompatActivity() {
             val key = etKey.text.toString().trim()
             val secret = etSecret.text.toString().trim()
             val agent = etAgent.text.toString().trim()
+            val invite = etInvite.text.toString().trim()
 
             if (key.isEmpty() || secret.isEmpty()) {
-                Toast.makeText(this, R.string.msg_need_key_secret, Toast.LENGTH_LONG).show()
+                // v14: the invite link is independent of the Bybit credentials --
+                // allow saving it alone (the watcher needs it after a fresh
+                // install wiped the TDLib channel cache).
+                if (invite.isNotEmpty()) {
+                    File(filesDir, "channel_invite.txt").writeText(invite)
+                    Toast.makeText(this, R.string.msg_saved, Toast.LENGTH_SHORT).show()
+                    finish()
+                } else {
+                    Toast.makeText(this, R.string.msg_need_key_secret, Toast.LENGTH_LONG).show()
+                }
                 return@setOnClickListener
             }
 
@@ -76,6 +89,10 @@ class SettingsActivity : AppCompatActivity() {
             // Write LAN agent secret (only if the field was filled).
             if (agent.isNotEmpty()) {
                 File(filesDir, "agent_secret.txt").writeText(agent)
+            }
+            // Write the channel invite link (only if the field was filled).
+            if (invite.isNotEmpty()) {
+                File(filesDir, "channel_invite.txt").writeText(invite)
             }
 
             Toast.makeText(this, R.string.msg_saved, Toast.LENGTH_SHORT).show()

@@ -20,6 +20,7 @@
     <string name="hint_api_key">Bybit API key</string>
     <string name="hint_api_secret">Bybit API secret</string>
     <string name="hint_agent_secret">LAN agent secret (shared with the PC)</string>
+    <string name="hint_channel_invite">Telegram channel invite link (t.me/+...)</string>
     <string name="save">Save</string>
     <string name="msg_need_key_secret">API key and secret are required.</string>
     <string name="msg_saved">Saved.</string>
