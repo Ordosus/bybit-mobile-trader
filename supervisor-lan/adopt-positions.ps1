@@ -77,7 +77,7 @@ $positions = @(
 # All DCA adds are gone (filled or cancelled) -> empty order id.
 foreach ($p in $positions) { $p | Add-Member -NotePropertyName dca_order_id -NotePropertyValue '' -Force }
 
-$body = @{ positions = $positions } | ConvertTo-Json -Depth 8 -Compress
+$body = @{ action = 'adopt_positions'; positions = $positions } | ConvertTo-Json -Depth 8 -Compress
 Write-Host "sending adopt_positions ($($positions.Count) records)..."
 $resp = Send-AgentCommand $body
 Write-Host ($resp | ConvertTo-Json -Depth 8)
