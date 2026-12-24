@@ -68,7 +68,8 @@ if ($icpTargets.Count -eq 0) {
 
 # --- 3. build the adoption payload (facts from the 17:35+02 audit) --------
 $positions = @(
-    @{ symbol = 'ARKMUSDT';  side = 'LONG';  qty = 309;    init_qty = 309;    avg_px = 0.06084;    be_done = $true;  dca_done = $true;  dca_px = 0.0588;  targets = @(0.06141, 0.063483, 0.065879, 0.068873); stop = 0.05651; msg_id = 20690; resync = $false }
+    # ARKM REMOVED 2026-12-25 01:2x+02: the position closed on the exchange
+    # (fee-adjusted BE stop 0.06102 hit) before re-adoption -- nothing to adopt.
     @{ symbol = 'LINEAUSDT'; side = 'SHORT'; qty = -12040; init_qty = 12040;  avg_px = 0.00162732; be_done = $false; dca_done = $true;  dca_px = 0.001715; targets = @(0.001585, 0.001517, 0.001436, 0.001312); stop = 0.001838; msg_id = 0;     resync = $false }
     @{ symbol = 'ORDIUSDT';  side = 'SHORT'; qty = -8.98;  init_qty = 8.98;   avg_px = 2.17598441; be_done = $false; dca_done = $true;  dca_px = 2.2486;  targets = @(2.091, 1.999, 1.889, 1.747);            stop = 2.39;    msg_id = 0;     resync = $false }
     @{ symbol = 'ICPUSDT';   side = 'SHORT'; qty = -7;     init_qty = 3.5;    avg_px = 1.4445;     be_done = $false; dca_done = $true;  dca_px = 1.4591;  targets = $icpTargets;                                      stop = 1.533;   msg_id = 20680; resync = $true }
