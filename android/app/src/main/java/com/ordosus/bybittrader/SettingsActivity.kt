@@ -3,6 +3,7 @@ package com.ordosus.bybittrader
 import android.os.Bundle
 import android.widget.Button
 import android.widget.EditText
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
@@ -46,6 +47,17 @@ class SettingsActivity : AppCompatActivity() {
         }
         val agentFile = File(filesDir, "agent_secret.txt")
         if (agentFile.exists()) etAgent.setText(agentFile.readText().trim())
+
+        // Version display (user request 2026-12-24): versionName + versionCode
+        // from the package manager -- versionCode is manifest-driven
+        // (build.gradle), so this always shows what is REALLY installed.
+        val tvVersion = findViewById<TextView>(R.id.tv_version)
+        val pkg = try { packageManager.getPackageInfo(packageName, 0) } catch (_: Exception) { null }
+        if (pkg != null) {
+            tvVersion.text = getString(R.string.version_fmt, pkg.versionName ?: "?", pkg.versionCode.toInt())
+        } else {
+            tvVersion.text = getString(R.string.version_fmt, "?", 0)
+        }
 
         findViewById<Button>(R.id.btn_save).setOnClickListener {
             val key = etKey.text.toString().trim()

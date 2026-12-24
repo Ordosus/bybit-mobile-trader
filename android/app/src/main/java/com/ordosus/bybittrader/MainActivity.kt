@@ -19,12 +19,13 @@ import java.util.Locale
 /**
  * Stats dashboard (classic Views — no Compose).
  *
- * - Wallet balance, open positions (symbol, side, qty, entry, realized PnL,
+ * - Wallet balance, open positions (symbol, side, qty, open TPs, realized PnL,
  *   unrealized PnL), engine status, last-updated time.
  * - Refresh button (immediate pull), Start/Stop engine button,
  *   hidden Settings entry (top-right menu) for credentials.
  * - Update banner appears when UpdateManager has a downloaded APK waiting
- *   that is NOT yet installed (updatePending()).
+ *   that is NOT yet installed (updatePending()), or shows live download
+ *   progress while an update downloads (updateState()/downloadPercent()).
  *
  * Background polling: a plain Handler loop on the main looper —
  * 60 s cadence while the screen is visible, 300 s while paused (battery).
@@ -144,6 +145,33 @@ class MainActivity : AppCompatActivity() {
                 error = e.message
             }
 
+            // Open target-order counts per position (user request 2026-12-24:
+            // the Entry column was replaced with "TPs"). A TP rung is a Limit
+            // order on the OPPOSITE side of the position, priced beyond the
+            // average entry in the profit direction (LONG -> Sell limits above
+            // entry, SHORT -> Buy limits below entry). That filter naturally
+            // excludes DCA adds (same side, adverse level) and stop orders
+            // (market-triggered). A failing symbol just shows 0.
+            val tpCounts = mutableMapOf<String, Int>()
+            for (pos in positions) {
+                val sym = pos.optString("symbol", "")
+                if (sym.isEmpty()) continue
+                val side = pos.optString("side", "")
+                val entry = pos.optString("avgPrice", "").toDoubleOrNull() ?: 0.0
+                var n = 0
+                try {
+                    for (o in client.getOrders(sym)) {
+                        if (o.optString("orderType", "") != "Limit") continue
+                        val oside = o.optString("side", "")
+                        val oprice = o.optString("price", "").toDoubleOrNull() ?: 0.0
+                        val isTp = (side == "Buy" && oside == "Sell" && entry > 0.0 && oprice > entry) ||
+                                   (side == "Sell" && oside == "Buy" && entry > 0.0 && oprice < entry)
+                        if (isTp) n++
+                    }
+                } catch (_: Exception) { /* orders unavailable for this symbol */ }
+                tpCounts[sym] = n
+            }
+
             // Also nudge the update check on manual refresh.
             Thread { updater.pollNow() }.apply { isDaemon = true; start() }
 
@@ -162,6 +190,11 @@ class MainActivity : AppCompatActivity() {
             // updatePending() (not a bare pendingApk() check) — it ignores
             // already-installed / legacy records, so the banner can't stick.
             val pending = updater.updatePending()
+            // Live update-process state for the banner (user request
+            // 2026-12-24: progress visible in-app too -- the notification
+            // carries the real progress bar during the download).
+            val updState = updater.updateState()
+            val updPct = updater.downloadPercent()
             val ts = tsFormat.format(Date())
 
             runOnUiThread {
@@ -183,8 +216,18 @@ class MainActivity : AppCompatActivity() {
                 btnEngine.text = if (engine) getString(R.string.stop_engine)
                                  else getString(R.string.start_engine)
 
-                // Update banner
-                tvBanner.visibility = if (pending) View.VISIBLE else View.GONE
+                // Update banner: pending install OR live download progress
+                when {
+                    pending -> {
+                        tvBanner.visibility = View.VISIBLE
+                        tvBanner.text = getString(R.string.update_banner)
+                    }
+                    updState == "downloading" -> {
+                        tvBanner.visibility = View.VISIBLE
+                        tvBanner.text = getString(R.string.update_downloading, updPct)
+                    }
+                    else -> tvBanner.visibility = View.GONE
+                }
 
                 // Positions list (built programmatically to avoid extra deps)
                 llPositions.removeAllViews()
@@ -195,11 +238,12 @@ class MainActivity : AppCompatActivity() {
                     llPositions.addView(makeRow(getString(R.string.no_positions), "", "", "", "", ""))
                 } else {
                     // Header = one cell per column, joined with the same
-                    // separator as the data rows. The old code appended
-                    // "Side | Qty | Entry | PnL" to the pos_header string,
-                    // which ALREADY contained those words -> doubled legend.
-                    llPositions.addView(makeRow("Symbol", "Side", "Qty", "Entry", "Realized", "Unrealized"))
+                    // separator as the data rows. "Entry" was replaced with
+                    // "TPs" (open target-order count) per user request
+                    // 2026-12-24 -- see the tpCounts computation above.
+                    llPositions.addView(makeRow("Symbol", "Side", "Qty", "TPs", "Realized", "Unrealized"))
                     for (p in positionsCopy) {
+                        val sym = p.optString("symbol", "?")
                         // Bybit V5 field names are British-spelled and differ
                         // from the obvious guesses: avgPrice (not entryPrice),
                         // unrealisedPnl / cumRealisedPnl (not ...ized...).
@@ -209,10 +253,10 @@ class MainActivity : AppCompatActivity() {
                         val color = if (unrealized.toDoubleOrNull()?.let { it < 0 } == true)
                             0xFFE57373.toInt() else 0xFF81C784.toInt()
                         llPositions.addView(makeRow(
-                            p.optString("symbol", "?"),
+                            sym,
                             p.optString("side", "?"),
                             p.optString("size", "?"),
-                            p.optString("avgPrice", "?"),
+                            tpCounts[sym]?.toString() ?: "0",
                             realized,
                             unrealized))
                         val last = llPositions.getChildAt(llPositions.childCount - 1)

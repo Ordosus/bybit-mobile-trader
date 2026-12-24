@@ -78,11 +78,11 @@ jobs:
             git push origin "$TAG"
           fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "$APK" \
+            gh release create "$TAG" "$APK#bybit-mobile-trader.apk" \
               --title "Release $TAG" \
-              --notes "Debug APK for Bybit Trader v${{ steps.manifest.outputs.version }} (sha256: ${{ steps.sha.outputs.sha256 }})"
+              --notes "Bybit Trader v${{ steps.manifest.outputs.version }} APK (sha256: ${{ steps.sha.outputs.sha256 }})"
           else
-            gh release upload "$TAG" "$APK" --clobber
+            gh release upload "$TAG" "$APK#bybit-mobile-trader.apk" --clobber
           fi
           # Auto-fill the manifest sha256 and commit it ([skip ci]) so the
           # phone's update check always verifies against the published build —

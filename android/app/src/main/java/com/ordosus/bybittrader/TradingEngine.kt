@@ -365,6 +365,187 @@ class TradingEngine(private val ctx: Context) {
         return a
     }
 
+    // ------------------------------------------------------ LAN order module
+
+    /** Error envelope for the LAN order actions (LanAgent place_order /
+     *  cancel_order / orders). */
+    private fun lanError(msg: String): JSONObject =
+        JSONObject().put("ok", false).put("error", msg)
+
+    /** Place an order on request (LAN `place_order`). Qty snaps to the symbol's
+     *  lot step (nearest), a Limit price to the tick; Limit orders default to
+     *  GTC so they can rest. Optional `cancel_after_hours` registers an
+     *  auto-cancel watch (user rule 2026-12-24: "check in 12 hours if the
+     *  limit order executed; if not, cancel it") -- the manage loop cancels
+     *  the order if it is still open after that long. */
+    fun placeOrderRequest(req: JSONObject): JSONObject {
+        val sym = req.optString("symbol", "")
+        val side = req.optString("side", "")
+        val orderType = req.optString("order_type", req.optString("orderType", "Market"))
+        val qtyStr = req.optString("qty", "")
+        val priceStr = req.optString("price", "")
+        val reduceOnly = req.optBoolean("reduce_only", req.optBoolean("reduceOnly", false))
+        val cancelHours = req.optDouble("cancel_after_hours", 0.0)
+        val tif = req.optString("time_in_force", "")
+        if (sym.isEmpty() || (side != "Buy" && side != "Sell")) {
+            return lanError("symbol and side (Buy/Sell) are required")
+        }
+        val qtyStep = qtyStepOf(sym)
+        val qty = qtyStr.toDoubleOrNull() ?: return lanError("qty must be a number")
+        val snappedQty = roundToStep(qty, qtyStep)
+        if (snappedQty < qtyStep) return lanError("qty rounds below the lot step ($qtyStep)")
+        var price: String? = null
+        if (orderType == "Limit") {
+            val tick = tickOf(sym)
+            val px = priceStr.toDoubleOrNull() ?: return lanError("Limit orders need a price")
+            price = fmtNum(snapToTick(px, tick))
+        }
+        val effectiveTif = if (orderType == "Limit" && tif.isEmpty()) "GTC"
+                           else if (tif.isEmpty()) null else tif
+        val r = placeOrderSafe(sym, side, orderType, fmtNum(snappedQty), price, reduceOnly, effectiveTif)
+        if (!r.ok) return lanError("order failed: ${r.msg.take(160)}")
+        val out = JSONObject()
+            .put("ok", true)
+            .put("order_id", r.orderId ?: "")
+            .put("symbol", sym)
+            .put("side", side)
+            .put("order_type", orderType)
+            .put("qty", fmtNum(snappedQty))
+            .put("price", price ?: "")
+            .put("reduce_only", reduceOnly)
+        if (cancelHours > 0.0 && r.orderId != null) {
+            val cancelAt = System.currentTimeMillis() + (cancelHours * 3_600_000.0).toLong()
+            val arr = st.optJSONArray("watch_orders") ?: JSONArray()
+            val rec = JSONObject()
+                .put("order_id", r.orderId)
+                .put("symbol", sym)
+                .put("cancel_at_ms", cancelAt)
+            arr.put(rec)
+            st.put("watch_orders", arr)
+            saveState()
+            out.put("auto_cancel_at_ms", cancelAt)
+            log("order_watch_added", "symbol" to sym, "orderId" to r.orderId,
+                "cancel_after_hours" to cancelHours)
+        }
+        log("order_placed_lan", "symbol" to sym, "side" to side, "type" to orderType,
+            "qty" to fmtNum(snappedQty), "price" to (price ?: ""), "orderId" to r.orderId)
+        return out
+    }
+
+    /** Cancel an order on request (LAN `cancel_order`); also drops any
+     *  auto-cancel watch for it. */
+    fun cancelOrderRequest(req: JSONObject): JSONObject {
+        val sym = req.optString("symbol", "")
+        val orderId = req.optString("order_id", req.optString("orderId", ""))
+        if (sym.isEmpty() || orderId.isEmpty()) {
+            return lanError("symbol and order_id are required")
+        }
+        try {
+            client.cancelOrder(sym, orderId)
+            dropWatch(orderId)
+            log("order_cancelled_lan", "symbol" to sym, "orderId" to orderId)
+            return JSONObject().put("ok", true).put("order_id", orderId).put("symbol", sym)
+        } catch (e: Exception) {
+            return lanError("cancel failed: ${(e.message ?: "unknown").take(160)}")
+        }
+    }
+
+    /** Remove a watch entry by orderId (persisted). */
+    private fun dropWatch(orderId: String) {
+        val arr = st.optJSONArray("watch_orders") ?: return
+        val keep = JSONArray()
+        for (i in 0 until arr.length()) {
+            val w = arr.optJSONObject(i) ?: continue
+            if (w.optString("order_id", "") != orderId) keep.put(w)
+        }
+        st.put("watch_orders", keep)
+        saveState()
+    }
+
+    /** List open orders (LAN `orders`). With "symbol": that symbol only;
+     *  without: every tracked-position symbol plus every watched order. */
+    fun openOrdersRequest(req: JSONObject): JSONObject {
+        val sym = req.optString("symbol", "")
+        val syms = mutableListOf<String>()
+        if (sym.isNotEmpty()) {
+            syms.add(sym)
+        } else {
+            val pos = st.getJSONObject("positions")
+            val it = pos.keys()
+            while (it.hasNext()) syms.add(it.next())
+            val arr = st.optJSONArray("watch_orders")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val w = arr.optJSONObject(i) ?: continue
+                    val s = w.optString("symbol", "")
+                    if (s.isNotEmpty() && !syms.contains(s)) syms.add(s)
+                }
+            }
+        }
+        val out = JSONObject().put("ok", true)
+        val list = JSONArray()
+        val errors = JSONArray()
+        for (s in syms) {
+            try {
+                for (o in client.getOrders(s)) {
+                    val rec = JSONObject()
+                        .put("symbol", s)
+                        .put("order_id", o.optString("orderId", ""))
+                        .put("side", o.optString("side", ""))
+                        .put("order_type", o.optString("orderType", ""))
+                        .put("price", o.optString("price", ""))
+                        .put("qty", o.optString("qty", ""))
+                        .put("status", o.optString("orderStatus", ""))
+                    list.put(rec)
+                }
+            } catch (e: Exception) {
+                errors.put("$s: ${(e.message ?: "unknown").take(120)}")
+            }
+        }
+        out.put("orders", list)
+        out.put("errors", errors)
+        out.put("ts", System.currentTimeMillis())
+        return out
+    }
+
+    /** Auto-cancel watch (user rule 2026-12-24): called from the manage loop;
+     *  an order still open after its cancel_at_ms is cancelled, and orders
+     *  that are gone (filled / cancelled elsewhere) are dropped from the
+     *  watch. State persists across restarts (trader_state.json). */
+    private fun checkWatchOrders() {
+        val arr = st.optJSONArray("watch_orders") ?: return
+        if (arr.length() == 0) return
+        val now = System.currentTimeMillis()
+        val keep = JSONArray()
+        var dropped = 0
+        for (i in 0 until arr.length()) {
+            val w = arr.optJSONObject(i) ?: continue
+            val orderId = w.optString("order_id", "")
+            val sym = w.optString("symbol", "")
+            val cancelAt = w.optLong("cancel_at_ms", 0L)
+            if (orderId.isEmpty() || sym.isEmpty()) { dropped++; continue }
+            val stillOpen = try { openOrderIds(sym).contains(orderId) } catch (_: Exception) { true }
+            if (!stillOpen) { dropped++; continue } // filled or cancelled: watch done
+            if (now >= cancelAt) {
+                try {
+                    client.cancelOrder(sym, orderId)
+                    log("order_auto_cancelled", "symbol" to sym, "orderId" to orderId)
+                    dropped++
+                } catch (e: Exception) {
+                    log("order_auto_cancel_error", "symbol" to sym, "orderId" to orderId,
+                        "err" to (e.message ?: "").take(120))
+                    keep.put(w) // API hiccup: retry next loop
+                }
+            } else {
+                keep.put(w)
+            }
+        }
+        if (dropped > 0) {
+            st.put("watch_orders", keep)
+            saveState()
+        }
+    }
+
     // ------------------------------------------------------- signal ingest
 
     /** Enqueue a raw payload (structured signal object or update-post text).
@@ -807,6 +988,11 @@ class TradingEngine(private val ctx: Context) {
                 managePositions()
             } catch (e: Exception) {
                 log("manage_error", "err" to (e.message ?: "").take(200))
+            }
+            try {
+                checkWatchOrders()
+            } catch (e: Exception) {
+                log("watch_orders_error", "err" to (e.message ?: "").take(200))
             }
             saveState()
             EngineController.touchHeartbeat(ctx)

@@ -19,6 +19,13 @@
         android:text="@string/settings_hint"
         android:textColor="#9E9E9E" />
 
+    <TextView
+        android:id="@+id/tv_version"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:textColor="#9E9E9E" />
+
     <EditText
         android:id="@+id/et_api_key"
         android:layout_width="match_parent"

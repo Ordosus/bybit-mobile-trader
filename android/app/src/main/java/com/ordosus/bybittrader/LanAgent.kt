@@ -17,7 +17,9 @@ import java.net.Socket
  *   POST http://<phone-ip>:18501/command
  *   Header: X-Agent-Secret: <shared secret>
  *   Body:   {"action": "ping" | "status" | "update" | "update_now" | "restart_engine" |
- *            "start_engine" | "stop_engine" | "engine_status" | "signal"}
+ *            "start_engine" | "stop_engine" | "engine_status" | "signal" |
+ *            "watcher_status" | "engine_diag" | "app_version" |
+ *            "place_order" | "cancel_order" | "orders"}
  *
  * "update" (alias "update_now") is the supervisor's custom update signal:
  * the phone runs ONE manifest check on demand (no autonomous polling).
@@ -262,6 +264,77 @@ class LanAgent(private val ctx: Context) {
                     return JSONObject()
                         .put("ok", false)
                         .put("action", "engine_diag")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "app_version" -> {
+                // Installed version + live update-process state (user request
+                // 2026-12-24: the PC must see/control the update end-to-end --
+                // trigger via "update", watch progress/state here, verify the
+                // versionCode bump after the user taps install).
+                try {
+                    val out = JSONObject()
+                        .put("ok", true)
+                        .put("action", "app_version")
+                        .put("app", updateManager.statusJson())
+                        .put("ts", System.currentTimeMillis())
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "app_version")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "place_order" -> {
+                // Manual order placement over LAN (user request 2026-12-24 --
+                // lets the PC open/manage positions through the phone while
+                // the PC pipeline is stopped). Body adds: symbol, side
+                // (Buy/Sell), order_type (Market/Limit), qty, price (Limit),
+                // reduce_only, cancel_after_hours (optional auto-cancel watch).
+                try {
+                    val rec = JSONObject(body)
+                    val out = EngineController.engine(ctx).placeOrderRequest(rec)
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "place_order")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "cancel_order" -> {
+                // Body adds: symbol, order_id.
+                try {
+                    val rec = JSONObject(body)
+                    val out = EngineController.engine(ctx).cancelOrderRequest(rec)
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "cancel_order")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "orders" -> {
+                // Open orders listing. Body: optional {"symbol": "XXX"};
+                // without it, all tracked-position + watched-order symbols.
+                try {
+                    val rec = JSONObject(body)
+                    val out = EngineController.engine(ctx).openOrdersRequest(rec)
+                    return out.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "orders")
                         .put("error", msg)
                         .toString()
                 }

@@ -27,10 +27,13 @@ import java.security.MessageDigest
  *   and stuck the update banner on an already-installed version; the
  *   versionCode is the ground truth and stale pending records are cleared.
  * - When a newer version exists:
- *     (a) android_app component — resolves the GitHub release tagged v<version>,
- *         finds the asset named after manifest artifact ("android/app-debug.apk"
- *         -> asset "app-debug.apk"), downloads it to <filesDir>/updates/, and
- *         verifies SHA-256 when the manifest provides a non-empty sha256.
+ *     (a) android_app component — downloads the release asset named after the
+ *         manifest artifact ("android/bybit-mobile-trader.apk" -> asset
+ *         "bybit-mobile-trader.apk") via the direct releases/download URL (no
+ *         api.github.com lookup -- it is rate-limited per IP and a 403 there
+ *         silently killed updates), into <filesDir>/updates/, verifies
+ *         SHA-256 when provided, and shows live download progress (ongoing
+ *         notification progress bar + state readable via LAN app_version).
  *     (b) src/ components (trader_engine, scripts) — the listed directories are
  *         mirrored from the repo into <cacheDir>/engine_cache/ via the GitHub
  *         contents API (raw.githubusercontent cannot list directories).
@@ -44,17 +47,52 @@ class UpdateManager(private val ctx: Context) {
         const val MANIFEST_URL =
             "https://raw.githubusercontent.com/Ordosus/bybit-mobile-trader/main/update/manifest.json"
         const val REPO_API = "https://api.github.com/repos/Ordosus/bybit-mobile-trader"
+        const val REPO_DL = "https://github.com/Ordosus/bybit-mobile-trader/releases/download"
         private const val PREFS = "update"
         private const val KEY_PENDING_APK = "pending_apk_path"
         private const val KEY_PENDING_VERSION = "pending_apk_version"
         private const val CHANNEL_ID = "update_channel"
         private const val NOTIF_ID = 1001
+        private const val NOTIF_ID_PROGRESS = 1002
     }
 
     private val prefs by lazy { ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
-    /** One manifest check + download-if-newer (supervisor signal or Refresh tap). */
+    // Update-process state (user request 2026-12-24: the PC must be able to
+    // see and control the update end-to-end). Volatile: written from the
+    // update thread, read from LAN-agent / UI threads.
+    @Volatile private var state = "idle" // idle|checking|downloading|verifying|ready|up-to-date|error
+    @Volatile private var downloadPercent = 0
+    @Volatile private var lastError = ""
+
+    fun updateState(): String = state
+    fun downloadPercent(): Int = downloadPercent
+
+    /** Snapshot for the LAN `app_version` action: installed version + the
+     *  live state of the update process (so the PC supervisor can drive it). */
+    fun statusJson(): JSONObject {
+        val o = JSONObject()
+        o.put("version_name", installedVersionName())
+        o.put("version_code", installedVersionCode())
+        o.put("update_pending", updatePending())
+        o.put("pending_version", prefs.getInt(KEY_PENDING_VERSION, 0))
+        o.put("download_percent", downloadPercent)
+        o.put("state", state)
+        o.put("last_error", lastError)
+        o.put("ts", System.currentTimeMillis())
+        return o
+    }
+
+    private fun installedVersionName(): String = try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
+    } catch (_: Exception) { "?" }
+
+    /** One manifest check + download-if-newer (supervisor signal or Refresh tap).
+     *  Failures are recorded in `lastError`/`state` instead of being swallowed
+     *  silently -- the LAN `app_version` action exposes them to the PC. */
     fun pollNow() {
+        state = "checking"
+        lastError = ""
         try {
             val manifest = fetchJson(MANIFEST_URL)
             val version = manifest.optJSONObject("components")
@@ -67,11 +105,15 @@ class UpdateManager(private val ctx: Context) {
                 // pending record so the banner can never stick on an
                 // already-installed version.
                 clearPending()
+                state = "up-to-date"
             }
             // Engine source refresh (cheap, informational):
             val engine = manifest.optJSONObject("components")?.optJSONObject("trader_engine")
             if (engine != null) fetchPaths(engine)
-        } catch (_: Exception) { /* offline / transient — next tick retries */ }
+        } catch (e: Exception) {
+            lastError = (e.message ?: "unknown").take(200)
+            state = "error"
+        }
     }
 
     /** Path of a pending (downloaded, uninstalled) update APK, or null. */
@@ -133,19 +175,44 @@ class UpdateManager(private val ctx: Context) {
 
     private fun fetchJson(url: String): JSONObject = JSONObject(fetchText(url))
 
-    private fun download(url: String, outFile: File): Long {
+    /** Download with byte-level progress. trackProgress=false for the small
+     *  engine-source mirrors (fetchPaths) so they don't clobber the APK
+     *  progress shown to the user. */
+    private fun download(url: String, outFile: File, trackProgress: Boolean = true): Long {
         val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
         conn.connectTimeout = 20_000
         conn.readTimeout = 120_000
         // HttpURLConnection follows redirects by default (no property assignment
         // needed; followRedirects is an OkHttp-style name).
-        val total = conn.inputStream.use { input ->
-            outFile.outputStream().use { out ->
-                input.copyTo(out)
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw java.io.IOException("HTTP $code for $url")
+        }
+        val totalLen = conn.contentLengthLong
+        var read = 0L
+        var lastReported = -10
+        val buf = ByteArray(64 * 1024)
+        outFile.outputStream().use { out ->
+            conn.inputStream.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    read += n
+                    if (trackProgress && totalLen > 0) {
+                        val pct = (read * 100 / totalLen).toInt()
+                        downloadPercent = pct
+                        if (pct >= lastReported + 5 || pct == 100) {
+                            lastReported = pct
+                            postProgressNotification(pct)
+                        }
+                    }
+                }
             }
         }
         conn.disconnect()
-        return total
+        return read
     }
 
     private fun sha256(f: File): String {
@@ -162,39 +229,42 @@ class UpdateManager(private val ctx: Context) {
     }
 
     /**
-     * Resolve the GitHub release v<version>, find the asset matching the
-     * manifest artifact basename, download to filesDir/updates/, verify SHA-256
-     * when provided, then notify + record pending install.
+     * Download the release APK for v<version> and record it as pending.
+     * The download URL is built DIRECTLY from the manifest artifact name
+     * (releases/download/v<N>/<asset> -- GitHub redirects to the asset and
+     * HttpURLConnection follows it). The old code looked the asset up via
+     * api.github.com, which is anonymous-rate-limited per IP -- the phone
+     * shares the router's public IP with this PC, and a 403 there silently
+     * killed updates (user report 2026-12-24). Errors now land in
+     * lastError/state instead of vanishing.
      */
     private fun fetchAndroidApp(manifest: JSONObject, version: Int) {
         val comp = manifest.getJSONObject("components").getJSONObject("android_app")
-        val artifactName = comp.optString("artifact", "android/app-debug.apk").substringAfterLast('/')
+        val artifactName = comp.optString("artifact", "android/bybit-mobile-trader.apk").substringAfterLast('/')
         val expectedSha = comp.optString("sha256", "")
 
-        // GitHub release metadata: find asset by name.
-        val rel = fetchJson("$REPO_API/releases/tags/v$version")
-        val assets = rel.getJSONArray("assets")
-        var downloadUrl: String? = null
-        var size = 0L
-        for (i in 0 until assets.length()) {
-            val a = assets.getJSONObject(i)
-            if (a.optString("name") == artifactName) {
-                downloadUrl = a.optString("browser_download_url")
-                break
-            }
-        }
-        if (downloadUrl == null) return // asset not published yet — skip
-
+        val url = "$REPO_DL/v$version/$artifactName"
         val dir = File(ctx.filesDir, "updates").apply { mkdirs() }
         val target = File(dir, "$artifactName-$version.apk")
-        download(downloadUrl, target)
-        size = target.length()
+        state = "downloading"
+        downloadPercent = 0
+        try {
+            download(url, target)
+        } catch (e: Exception) {
+            target.delete()
+            lastError = "download failed: ${(e.message ?: "unknown").take(160)}"
+            state = "error"
+            return
+        }
 
+        state = "verifying"
         if (expectedSha.isNotEmpty()) {
             val actual = sha256(target)
             if (!actual.equals(expectedSha, ignoreCase = true)) {
                 target.delete()
-                return // corrupted or tampered download — discard
+                lastError = "sha256 mismatch -- download corrupted or tampered; discarded"
+                state = "error"
+                return
             }
         }
 
@@ -205,6 +275,9 @@ class UpdateManager(private val ctx: Context) {
             .putString(KEY_PENDING_APK, target.absolutePath)
             .putInt(KEY_PENDING_VERSION, version)
             .commit()
+        state = "ready"
+        downloadPercent = 100
+        dismissProgressNotification()
         postUpdateNotification(version, target.name)
     }
 
@@ -224,7 +297,7 @@ class UpdateManager(private val ctx: Context) {
                 val url = e.optString("download_url")
                 if (url.isEmpty()) continue
                 val f = File(outDir, name)
-                try { download(url, f) } catch (_: Exception) { }
+                try { download(url, f, trackProgress = false) } catch (_: Exception) { }
             }
         }
     }
@@ -250,5 +323,30 @@ class UpdateManager(private val ctx: Context) {
             .setAutoCancel(true)
             .build()
         nm.notify(NOTIF_ID, notification)
+    }
+
+    /** Live download progress (user request 2026-12-24): an ongoing
+     *  notification with a real progress bar, updated every ~5%. Replaced by
+     *  the tap-to-install notification when the download finishes. */
+    private fun postProgressNotification(pct: Int) {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID, "App updates", NotificationManager.IMPORTANCE_HIGH)
+        nm.createNotificationChannel(channel)
+        val notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("Updating Bybit Trader")
+            .setContentText("Downloading update... $pct%")
+            .setProgress(100, pct, false)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(false)
+            .build()
+        nm.notify(NOTIF_ID_PROGRESS, notification)
+    }
+
+    private fun dismissProgressNotification() {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_ID_PROGRESS)
     }
 }
