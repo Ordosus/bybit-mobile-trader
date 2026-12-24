@@ -1,26 +1,26 @@
 {
-    "version":  12,
-    "updated":  "2026-12-24T14:46:14Z",
-    "min_app_version":  1,
-    "components":  {
-                       "android_app":  {
-                                           "version":  12,
-                                           "artifact":  "android/bybit-mobile-trader.apk",
-                                           "sha256":  ""
-                                       },
-                       "trader_engine":  {
-                                             "version":  1,
-                                             "paths":  [
-                                                           "src/bybit/",
-                                                           "src/telegram/"
-                                                       ]
-                                         },
-                       "scripts":  {
-                                       "version":  1,
-                                       "paths":  [
-                                                     "scripts/"
-                                                 ]
-                                   }
-                   },
-    "notes":  "Phone agent compares this manifest version against its installed version; on supervisor signal (LAN action \"update\") it downloads and installs listed components. sha256 is auto-filled by CI after each build ([skip ci] commit) - never edit manifests by hand on the phone side."
+  "version": 12,
+  "updated": "2026-12-24T14:46:14Z",
+  "min_app_version": 1,
+  "components": {
+    "android_app": {
+      "version": 12,
+      "artifact": "android/bybit-mobile-trader.apk",
+      "sha256": "332364207276183af28b1b9583bdba51e7b0524454498c9279d4053cffc7bc91"
+    },
+    "trader_engine": {
+      "version": 1,
+      "paths": [
+        "src/bybit/",
+        "src/telegram/"
+      ]
+    },
+    "scripts": {
+      "version": 1,
+      "paths": [
+        "scripts/"
+      ]
+    }
+  },
+  "notes": "Phone agent compares this manifest version against its installed version; on supervisor signal (LAN action \"update\") it downloads and installs listed components. sha256 is auto-filled by CI after each build ([skip ci] commit) - never edit manifests by hand on the phone side."
 }
