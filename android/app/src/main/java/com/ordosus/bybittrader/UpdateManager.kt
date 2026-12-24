@@ -65,6 +65,13 @@ class UpdateManager(private val ctx: Context) {
     @Volatile private var downloadPercent = 0
     @Volatile private var lastError = ""
 
+    // Re-entrancy guard (v13): the 60-s UI refresh used to launch another
+    // pollNow() while the first download was still running -- two threads
+    // writing the same target file corrupted it, SHA-verify failed, the file
+    // was deleted, and the cycle repeated forever (the reported "update
+    // download loop"). One check/download at a time, ever.
+    private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun updateState(): String = state
     fun downloadPercent(): Int = downloadPercent
 
@@ -91,6 +98,8 @@ class UpdateManager(private val ctx: Context) {
      *  Failures are recorded in `lastError`/`state` instead of being swallowed
      *  silently -- the LAN `app_version` action exposes them to the PC. */
     fun pollNow() {
+        // One update check at a time (see `busy`).
+        if (!busy.compareAndSet(false, true)) return
         state = "checking"
         lastError = ""
         try {
@@ -113,6 +122,8 @@ class UpdateManager(private val ctx: Context) {
         } catch (e: Exception) {
             lastError = (e.message ?: "unknown").take(200)
             state = "error"
+        } finally {
+            busy.set(false)
         }
     }
 
@@ -146,10 +157,28 @@ class UpdateManager(private val ctx: Context) {
         return true
     }
 
-    /** Intent that opens the system installer for the pending APK (user confirms). */
+    /** Intent that opens the system installer for the pending APK (user confirms).
+     *  v13 hardening for the reported "tap does nothing": Android 10+ silently
+     *  refuses APK installs from apps without the per-app "install unknown
+     *  apps" permission -- on HiOS that looked exactly like a dead tap. When
+     *  the permission is missing we open the system's unknown-sources settings
+     *  page instead; the user enables it there and taps the banner again to
+     *  install. getUriForFile failures are recorded instead of thrown. */
     fun installIntent(): Intent? {
         val apk = pendingApk() ?: return null
-        val uri: Uri = FileProvider.getUriForFile(ctx, "com.ordosus.bybittrader.fileprovider", apk)
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
+            val settings = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                .putExtra(android.provider.Settings.EXTRA_UNKNOWN_SOURCES_PACKAGE_NAME, ctx.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            lastError = "unknown-sources permission missing -- opening settings"
+            return settings
+        }
+        val uri: Uri = try {
+            FileProvider.getUriForFile(ctx, "com.ordosus.bybittrader.fileprovider", apk)
+        } catch (e: Exception) {
+            lastError = "FileProvider URI failed: ${(e.message ?: "unknown").take(160)}"
+            return null
+        }
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             // NEW_TASK is a FLAG (int), not a category — must go through addFlags.
@@ -242,6 +271,31 @@ class UpdateManager(private val ctx: Context) {
         val comp = manifest.getJSONObject("components").getJSONObject("android_app")
         val artifactName = comp.optString("artifact", "android/bybit-mobile-trader.apk").substringAfterLast('/')
         val expectedSha = comp.optString("sha256", "")
+
+        // Already downloaded + verified for this exact version? Go straight
+        // to "ready" -- do NOT re-download. The old flow re-downloaded the
+        // whole 90 MB APK on every 60-s UI refresh while an update was
+        // pending, which is the reported "update download loop".
+        val pendingPath = prefs.getString(KEY_PENDING_APK, null)
+        val pendingVersion = prefs.getInt(KEY_PENDING_VERSION, 0)
+        val pendingFile = pendingPath?.let { File(it) }
+        if (pendingPath != null && pendingVersion == version &&
+            pendingFile != null && pendingFile.exists() && pendingFile.length() > 0L) {
+            if (expectedSha.isEmpty() || sha256(pendingFile).equals(expectedSha, ignoreCase = true)) {
+                prefs.edit()
+                    .putString(KEY_PENDING_APK, pendingFile.absolutePath)
+                    .putInt(KEY_PENDING_VERSION, version)
+                    .commit()
+                dismissProgressNotification()
+                postUpdateNotification(version, pendingFile.name)
+                state = "ready"
+                downloadPercent = 100
+                lastError = ""
+                return
+            }
+            // Stored file does not match the manifest hash: re-download fresh.
+            prefs.edit().remove(KEY_PENDING_APK).remove(KEY_PENDING_VERSION).commit()
+        }
 
         val url = "$REPO_DL/v$version/$artifactName"
         val dir = File(ctx.filesDir, "updates").apply { mkdirs() }

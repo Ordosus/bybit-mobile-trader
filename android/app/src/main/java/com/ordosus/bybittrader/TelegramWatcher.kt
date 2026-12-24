@@ -125,6 +125,10 @@ class TelegramWatcher(private val ctx: Context) {
         try {
             val result = kotlinx.coroutines.runBlocking {
                 kotlinx.coroutines.withTimeout(15_000L) {
+                    // Materialize the chat first (see ensureBaseline): a cold
+                    // cache makes GetChatHistory fail with "Chat not found",
+                    // and the GetChat doubles as a live connectivity test.
+                    c.send(TdApi.GetChat(CHANNEL_ID))
                     c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 5, false))
                 }
             }
@@ -381,6 +385,15 @@ class TelegramWatcher(private val ctx: Context) {
         // -- the ARKM signal was missed this way (2026-12-24).
         if (stateFile.exists() && readLastId() > 0L) return
         try {
+            // v13: materialize the channel BEFORE reading its history. A fresh
+            // TDLib session has no cached chat object, so GetChatHistory fails
+            // with "Chat not found" until the channel syncs from the server --
+            // on the 2026-12-24 fresh install that left last_id at 0 forever
+            // and no channel updates were ever seen. GetChat forces the fetch
+            // and is idempotent; it also unblocks UpdateNewMessage for this
+            // chat.
+            val chat = c.send(TdApi.GetChat(CHANNEL_ID))
+            Log.i(TAG, "baseline: channel materialized (id=${chat.id})")
             val result = c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 100, false))
             val msgs = result.messages
             if (msgs != null && msgs.isNotEmpty()) {

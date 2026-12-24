@@ -19,7 +19,8 @@ import java.net.Socket
  *   Body:   {"action": "ping" | "status" | "update" | "update_now" | "restart_engine" |
  *            "start_engine" | "stop_engine" | "engine_status" | "signal" |
  *            "watcher_status" | "watcher_probe" | "engine_diag" | "app_version" |
- *            "place_order" | "cancel_order" | "orders"}
+ *            "place_order" | "cancel_order" | "orders" | "set_stop" |
+ *            "adopt_positions"}
  *
  * "update" (alias "update_now") is the supervisor's custom update signal:
  * the phone runs ONE manifest check on demand (no autonomous polling).
@@ -393,6 +394,42 @@ class LanAgent(private val ctx: Context) {
                     return JSONObject()
                         .put("ok", false)
                         .put("action", "status")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "set_stop" -> {
+                // Move a position's trading-stop SL and/or TP (user directive
+                // 2026-12-24: stop changes made while the PC pipeline is
+                // stopped go through the phone). Body adds "symbol" plus
+                // "sl"/"tp" (at least one required).
+                val req = JSONObject(body)
+                try {
+                    val resp = EngineController.engine(ctx).setStopRequest(req)
+                    return resp.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "set_stop")
+                        .put("error", msg)
+                        .toString()
+                }
+            }
+            "adopt_positions" -> {
+                // v13: rebuild tracked-position state after a fresh install
+                // wiped trader_state.json while positions kept running
+                // exchange-side (the 2026-12-24 incident). Body:
+                // {"positions": [ {...record...}, ... ]}.
+                val req = JSONObject(body)
+                try {
+                    val resp = EngineController.engine(ctx).adoptPositionsRequest(req)
+                    return resp.toString()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "unknown error"
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("action", "adopt_positions")
                         .put("error", msg)
                         .toString()
                 }

@@ -526,6 +526,133 @@ class TradingEngine(private val ctx: Context) {
         return out
     }
 
+    /** LAN `set_stop` (v13): move a position's trading-stop SL and/or TP.
+     *  Req: {"symbol": "...", "sl": <price>, "tp": <price>} -- at least one
+     *  of sl/tp; both snap to tick. Used for stop changes made while the PC
+     *  pipeline is stopped (user directive 2026-12-24) and for arming
+     *  fee-adjusted break-even from the PC. When the tracked record exists,
+     *  its sig.stop is updated too, so a later ladder resync does not revert
+     *  the manual stop back to the original signal value. */
+    fun setStopRequest(req: JSONObject): JSONObject {
+        val sym = req.optString("symbol", "")
+        if (sym.isEmpty()) return lanError("symbol required")
+        val sl = req.optDouble("sl", 0.0).takeIf { it > 0.0 }
+        val tp = req.optDouble("tp", 0.0).takeIf { it > 0.0 }
+        if (sl == null && tp == null) return lanError("at least one of sl/tp required")
+        val tick = tickOf(sym)
+        val resp = try {
+            client.setTradingStop(sym, sl?.let { snapToTick(it, tick) }, tp?.let { snapToTick(it, tick) })
+        } catch (e: Exception) {
+            return lanError("setTradingStop failed: ${(e.message ?: "unknown").take(120)}")
+        }
+        val retCode = resp.optInt("retCode", -1)
+        val p = st.getJSONObject("positions").optJSONObject(sym)
+        if (p != null) {
+            p.put("sl_id", "trading-stop")
+            val sig = p.optJSONObject("sig")
+            if (sig != null && sl != null) {
+                val stopArr = JSONArray()
+                stopArr.put(snapToTick(sl, tick))
+                sig.put("stop", stopArr)
+            }
+            saveState()
+            log("stop_set_lan", "symbol" to sym, "sl" to (sl ?: 0.0), "tp" to (tp ?: 0.0), "retCode" to retCode)
+        }
+        return JSONObject().put("ok", true).put("action", "set_stop")
+            .put("symbol", sym).put("retCode", retCode)
+            .put("sl", sl ?: 0.0).put("tp", tp ?: 0.0)
+    }
+
+    /** LAN `adopt_positions` (v13): rebuild tracked-position state after a
+     *  fresh install wiped trader_state.json while positions kept running
+     *  exchange-side (the 2026-12-24 incident). Req:
+     *  {"positions": [{ "symbol", "side" (LONG|SHORT), "qty" (signed),
+     *       "init_qty", "avg_px", "be_done", "dca_done", "dca_px",
+     *       "dca_order_id", "targets": [...], "stop": <px>,
+     *       "msg_id"?, "resync"? }]}
+     *  Each record is validated and upserted under the exchange symbol;
+     *  "resync": true also rebuilds the exchange ladder + trading-stop at
+     *  the adopted size (used for the stale ICP ladder). */
+    fun adoptPositionsRequest(req: JSONObject): JSONObject {
+        val arr = req.optJSONArray("positions") ?: return lanError("positions array required")
+        val positions = st.getJSONObject("positions")
+        val results = JSONArray()
+        var okCount = 0
+        for (i in 0 until arr.length()) {
+            val j = arr.optJSONObject(i) ?: continue
+            val sym = j.optString("symbol", "")
+            val side = j.optString("side", "").uppercase()
+            val qty = j.optDouble("qty", 0.0)
+            val avg = j.optDouble("avg_px", 0.0)
+            if (sym.isEmpty() || (side != "LONG" && side != "SHORT") || qty == 0.0 || avg <= 0.0) {
+                results.put(JSONObject().put("symbol", sym).put("ok", false)
+                    .put("error", "missing or invalid required fields"))
+                continue
+            }
+            val pair = if (sym.endsWith("USDT")) sym.removeSuffix("USDT") + "/USDT" else sym
+            val initQty = j.optDouble("init_qty", 0.0).takeIf { it > 0.0 } ?: kotlin.math.abs(qty)
+            val dcaPx = j.optDouble("dca_px", 0.0)
+            val dcaId = j.optString("dca_order_id", "")
+            val stopPx = j.optDouble("stop", 0.0)
+            // Targets: read the array defensively (numbers only, > 0).
+            val targets = mutableListOf<Double>()
+            val tj = j.optJSONArray("targets")
+            if (tj != null) {
+                for (k in 0 until tj.length()) {
+                    val v = tj.optDouble(k, 0.0)
+                    if (v > 0.0) targets.add(v)
+                }
+            }
+            val p = JSONObject()
+            p.put("pair", pair)
+            p.put("side", side)
+            p.put("qty", qty)
+            p.put("init_qty", initQty)
+            p.put("avg_px", avg)
+            p.put("be_done", j.optBoolean("be_done"))
+            p.put("dca_done", j.optBoolean("dca_done"))
+            p.put("dca_px", if (dcaPx > 0.0) dcaPx else JSONObject.NULL)
+            p.put("dca_order_id", if (dcaId.isNotEmpty() && dcaId != "null") dcaId else JSONObject.NULL)
+            p.put("sl_id", "trading-stop")
+            p.put("tp_ids", arrOf(emptyList()))
+            val sig = JSONObject()
+            sig.put("pair", pair)
+            sig.put("side", side)
+            sig.put("entry", fmtNum(avg))
+            val dcaArr = JSONArray()
+            if (dcaPx > 0.0) dcaArr.put(dcaPx)
+            sig.put("dca", dcaArr)
+            val tArr = JSONArray()
+            targets.forEach { tArr.put(it) }
+            sig.put("targets", tArr)
+            val sArr = JSONArray()
+            if (stopPx > 0.0) sArr.put(stopPx)
+            sig.put("stop", sArr)
+            val msgId = j.optLong("msg_id", 0L)
+            if (msgId > 0L) sig.put("msg_id", msgId)
+            p.put("sig", sig)
+            positions.put(sym, p)
+            var rc = -1
+            if (j.optBoolean("resync") && targets.isNotEmpty()) {
+                val slPx = if (p.optBoolean("be_done") && avg > 0.0) avg else null
+                val (tpIds, r) = syncOrders(sym, qty, side, targets, stopPx, slPx)
+                p.put("tp_ids", arrOf(tpIds))
+                p.put("sl_id", if (r == 0) "trading-stop" else JSONObject.NULL)
+                rc = r
+            }
+            saveState()
+            log("state_adopted", "symbol" to sym, "qty" to qty, "avg_px" to avg,
+                "init_qty" to initQty, "be_done" to p.optBoolean("be_done"),
+                "dca_done" to p.optBoolean("dca_done"), "resync" to j.optBoolean("resync"),
+                "retCode" to rc)
+            okCount++
+            results.put(JSONObject().put("symbol", sym).put("ok", true)
+                .put("qty", qty).put("resynced", j.optBoolean("resync")))
+        }
+        return JSONObject().put("ok", okCount > 0).put("adopted", okCount)
+            .put("total", arr.length()).put("results", results)
+    }
+
     /** Auto-cancel watch (user rule 2026-12-24): called from the manage loop;
      *  an order still open after its cancel_at_ms is cancelled, and orders
      *  that are gone (filled / cancelled elsewhere) are dropped from the

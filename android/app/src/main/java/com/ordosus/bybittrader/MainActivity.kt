@@ -83,9 +83,29 @@ class MainActivity : AppCompatActivity() {
             refreshData()
         }
         tvBanner.setOnClickListener {
-            // "Update available — tap to install" -> OS installer (one tap confirms).
+            // "Update available — tap to install" -> OS installer (one tap
+            // confirms). v13: a null intent used to silently refresh the data
+            // ("tap does nothing"); now it tells the user why and re-checks
+            // for the update file in the background. A blocked launch
+            // (installer activity missing) surfaces as a toast instead of a
+            // crash.
             val intent = updater.installIntent()
-            if (intent != null) startActivity(intent) else refreshData()
+            if (intent != null) {
+                try {
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    android.widget.Toast.makeText(this,
+                        "Installer could not start: ${(e.message ?: "unknown").take(120)}",
+                        android.widget.Toast.LENGTH_LONG).show()
+                    refreshData()
+                }
+            } else {
+                android.widget.Toast.makeText(this,
+                    "Update file not ready -- re-checking for updates",
+                    android.widget.Toast.LENGTH_SHORT).show()
+                Thread { updater.pollNow() }.apply { isDaemon = true; start() }
+                refreshData()
+            }
         }
 
         // Notification permission (Android 13+) so the update banner's
