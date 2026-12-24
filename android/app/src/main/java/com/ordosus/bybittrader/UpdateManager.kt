@@ -167,8 +167,8 @@ class UpdateManager(private val ctx: Context) {
     fun installIntent(): Intent? {
         val apk = pendingApk() ?: return null
         if (android.os.Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
-            val settings = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                .putExtra(android.provider.Settings.EXTRA_UNKNOWN_SOURCES_PACKAGE_NAME, ctx.packageName)
+            val settings = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + ctx.packageName))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             lastError = "unknown-sources permission missing -- opening settings"
             return settings
