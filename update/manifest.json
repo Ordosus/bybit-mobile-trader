@@ -6,7 +6,7 @@
     "android_app": {
       "version": 10,
       "artifact": "android/app-debug.apk",
-      "sha256": "6fa094d4141d8535b6b942cd733ecf7444f9248ef6c7269598b2f20025e96945"
+      "sha256": "55d6909ebd2d064956dbfd9018b31151fe6a36b6dc3c563c1c0b16f94c6c327a"
     },
     "trader_engine": {
       "version": 1,
