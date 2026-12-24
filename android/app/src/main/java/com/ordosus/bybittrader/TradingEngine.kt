@@ -42,9 +42,9 @@ class TradingEngine(private val ctx: Context) {
 
         // --- constants mirrored from auto_trader.py ---
         const val LOOP_SEC_MS = 15_000L
-        const val SIZE_FRACTION = 0.20
+        const val SIZE_FRACTION = 0.10 // user rule 2026-12-24: 10% of balance, pre-leverage budget
         const val LEVERAGE = 5.0
-        const val MAX_TOKEN_PRICE = 100.0
+        // price-cap rule REMOVED 2026-12-24 per user (MAX_TOKEN_PRICE deleted)
         const val FEE_MAKER = 0.001
         const val FEE_TAKER = 0.002
         const val FEE_BUFFER = FEE_MAKER + FEE_TAKER // 0.003
@@ -488,20 +488,16 @@ class TradingEngine(private val ctx: Context) {
         val sym = sig.symbol()
         val qtyStep = qtyStepOf(sym)
         val price = tickerPrice(sym)
-        val tokenPx = sig.dca.firstOrNull() ?: price
-        if (tokenPx > MAX_TOKEN_PRICE) {
-            log("signal_skipped_price_cap", "pair" to sig.pair, "price" to tokenPx)
-            return
-        }
         val bal = walletBalance()
-        // leverage multiplier: notional = 20% x LEVERAGE; floor rule: Bybit
-        // rejects market entries < 5 USDT (reduce-only exempt).
-        val levOk = setLeverageTry(sym)
-        val notional = if (levOk) maxOf(bal * SIZE_FRACTION * LEVERAGE, 5.0)
-                       else maxOf(bal * SIZE_FRACTION, 5.0)
+        // Sizing (user rule 2026-12-24): budget = max(10% of balance, 5 USDT) BEFORE
+        // leverage; notional = budget x LEVERAGE (5x). Leverage is applied
+        // unconditionally: the account rejects API set_leverage (ErrCode 10001),
+        // per-symbol leverage is set in the Bybit UI, and sizing must reflect it.
+        setLeverageTry(sym) // best-effort; result does not affect sizing
+        val notional = maxOf(bal * SIZE_FRACTION, 5.0) * LEVERAGE
         val coin = notional / price
         val contracts = ceil(coin / qtyStep) * qtyStep // qty in token units, multiple of lot step
-        if (contracts < 1.0) {
+        if (contracts < qtyStep) {
             log("signal_skipped_too_small", "pair" to sig.pair, "notional" to notional)
             return
         }

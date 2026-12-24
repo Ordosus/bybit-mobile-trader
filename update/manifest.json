@@ -1,10 +1,10 @@
 {
-  "version": 9,
-  "updated": "2026-12-24T12:20:00Z",
+  "version": 10,
+  "updated": "2026-12-24T12:32:00Z",
   "min_app_version": 1,
   "components": {
     "android_app": {
-      "version": 9,
+      "version": 10,
       "artifact": "android/app-debug.apk",
       "sha256": "6fa094d4141d8535b6b942cd733ecf7444f9248ef6c7269598b2f20025e96945"
     },
