@@ -1,8 +1,9 @@
 # send-command.ps1 -- supervisor-side tool: send a command to the phone's LAN agent.
 # Usage: .\send-command.ps1 -PhoneIp <ip> [-Action <action>]
-# Actions: update | update_now | status | engine_status | start_engine | stop_engine | restart_engine | signal | ping
-# ("update" = supervisor's custom update signal -- the phone runs ONE manifest
-#  check on demand; it never polls GitHub on its own.)
+# Actions: status | engine_status | app_version | start_engine | stop_engine |
+#          restart_engine | signal | ping (+ order/diagnostic/position actions)
+# ("update"/"update_now" were REMOVED 2026-12-25 -- the app has no in-app
+#  update machinery; new builds are installed manually via adb.)
 param(
     [Parameter(Mandatory = $true)]  [string]$PhoneIp,
     [string]$Action = "status",

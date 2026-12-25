@@ -6,7 +6,6 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Menu
 import android.view.MenuItem
-import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -23,9 +22,8 @@ import java.util.Locale
  *   unrealized PnL), engine status, last-updated time.
  * - Refresh button (immediate pull), Start/Stop engine button,
  *   hidden Settings entry (top-right menu) for credentials.
- * - Update banner appears when UpdateManager has a downloaded APK waiting
- *   that is NOT yet installed (updatePending()), or shows live download
- *   progress while an update downloads (updateState()/downloadPercent()).
+ * - New builds are installed manually via ADB (user decision 2026-12-25):
+ *   no in-app update checks, no download, no install banner.
  *
  * Background polling: a plain Handler loop on the main looper —
  * 60 s cadence while the screen is visible, 300 s while paused (battery).
@@ -36,13 +34,11 @@ class MainActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val client = BybitClient(this)
-    private val updater by lazy { UpdateManager(applicationContext) }
 
     private lateinit var tvBalance: TextView
     private lateinit var tvEngine: TextView
     private lateinit var tvUpdated: TextView
     private lateinit var llPositions: LinearLayout
-    private lateinit var tvBanner: TextView
     private lateinit var btnEngine: Button
 
     private val pollIntervalVisible = 60_000L
@@ -70,7 +66,6 @@ class MainActivity : AppCompatActivity() {
         tvEngine = findViewById(R.id.tv_engine)
         tvUpdated = findViewById(R.id.tv_updated)
         llPositions = findViewById(R.id.ll_positions)
-        tvBanner = findViewById(R.id.tv_update_banner)
         btnEngine = findViewById(R.id.btn_engine)
 
         findViewById<Button>(R.id.btn_refresh).setOnClickListener { refreshData() }
@@ -82,34 +77,8 @@ class MainActivity : AppCompatActivity() {
             }
             refreshData()
         }
-        tvBanner.setOnClickListener {
-            // "Update available — tap to install" -> OS installer (one tap
-            // confirms). v13: a null intent used to silently refresh the data
-            // ("tap does nothing"); now it tells the user why and re-checks
-            // for the update file in the background. A blocked launch
-            // (installer activity missing) surfaces as a toast instead of a
-            // crash.
-            val intent = updater.installIntent()
-            if (intent != null) {
-                try {
-                    startActivity(intent)
-                } catch (e: Exception) {
-                    android.widget.Toast.makeText(this,
-                        "Installer could not start: ${(e.message ?: "unknown").take(120)}",
-                        android.widget.Toast.LENGTH_LONG).show()
-                    refreshData()
-                }
-            } else {
-                android.widget.Toast.makeText(this,
-                    "Update file not ready -- re-checking for updates",
-                    android.widget.Toast.LENGTH_SHORT).show()
-                Thread { updater.pollNow() }.apply { isDaemon = true; start() }
-                refreshData()
-            }
-        }
-
-        // Notification permission (Android 13+) so the update banner's
-        // notification is actually visible.
+        // Notification permission (Android 13+) so the agent service's
+        // persistent notification is actually visible.
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
             != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -192,9 +161,6 @@ class MainActivity : AppCompatActivity() {
                 tpCounts[sym] = n
             }
 
-            // Also nudge the update check on manual refresh.
-            Thread { updater.pollNow() }.apply { isDaemon = true; start() }
-
             val wallet = walletJson
             val positionsCopy = positions
             val err = error
@@ -207,14 +173,6 @@ class MainActivity : AppCompatActivity() {
                 if (s < 60) "${s}s" else if (s < 3600) "${s / 60}m" else "${s / 3600}h"
             } else "never"
             val tracked = positionsCopy.size
-            // updatePending() (not a bare pendingApk() check) — it ignores
-            // already-installed / legacy records, so the banner can't stick.
-            val pending = updater.updatePending()
-            // Live update-process state for the banner (user request
-            // 2026-12-24: progress visible in-app too -- the notification
-            // carries the real progress bar during the download).
-            val updState = updater.updateState()
-            val updPct = updater.downloadPercent()
             val ts = tsFormat.format(Date())
 
             runOnUiThread {
@@ -235,19 +193,6 @@ class MainActivity : AppCompatActivity() {
                                 else getString(R.string.engine_stopped)
                 btnEngine.text = if (engine) getString(R.string.stop_engine)
                                  else getString(R.string.start_engine)
-
-                // Update banner: pending install OR live download progress
-                when {
-                    pending -> {
-                        tvBanner.visibility = View.VISIBLE
-                        tvBanner.text = getString(R.string.update_banner)
-                    }
-                    updState == "downloading" -> {
-                        tvBanner.visibility = View.VISIBLE
-                        tvBanner.text = getString(R.string.update_downloading, updPct)
-                    }
-                    else -> tvBanner.visibility = View.GONE
-                }
 
                 // Positions list (built programmatically to avoid extra deps)
                 llPositions.removeAllViews()

@@ -12,8 +12,6 @@
     <string name="balance_fmt">Wallet: %1$s USDT equity — %2$s USDT available</string>
     <string name="error_prefix">Error: %1$s</string>
     <string name="no_positions">No open positions</string>
-    <string name="update_banner">Update available — tap to install</string>
-    <string name="update_downloading">Updating — downloading %1$d%%</string>
 
     <string name="settings_title">Settings (credentials)</string>
     <string name="settings_hint">Stored only in the app\'s private files dir. Never shared, never hardcoded in source.</string>

@@ -1,3 +1,7 @@
+# RETIRED 2026-12-25 (user decision): the phone app no longer has in-app
+# update machinery (GitHub checks removed); installs are manual via ADB.
+# Do not run this script -- kept only for reference/history.
+#
 # trigger-update.ps1 -- supervisor-driven release pipeline.
 # User decision 2026-12-23: updates originate from the PC; the phone NEVER
 # polls GitHub on its own -- it waits for this script's "update" signal.

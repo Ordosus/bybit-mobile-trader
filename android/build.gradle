@@ -1,5 +1,5 @@
 // Root build file. Dependencies stay minimal: AGP + Kotlin plugin only.
-// The app module uses only androidx.core (FileProvider, ContextCompat) and
+// The app module uses only androidx.core (NotificationCompat, ContextCompat) and
 // androidx.appcompat — plus the Kotlin stdlib. JSON is parsed with the
 // built-in org.json; polling runs on plain threads + Handler (no coroutines
 // library, no androidx.work), to satisfy the "no external deps" constraint.

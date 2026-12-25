@@ -1,3 +1,7 @@
+# RETIRED 2026-12-25 (user decision): the phone app no longer has in-app
+# update machinery (GitHub checks removed); installs are manual via ADB.
+# Do not run this script -- kept only for reference/history.
+#
 # update-phone.ps1 -- drive a phone update end-to-end from the PC (phone v11+).
 #
 # Flow:

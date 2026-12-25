@@ -12,9 +12,9 @@ import org.json.JSONObject
 /**
  * Foreground service that keeps the LAN agent (and the Telegram watcher)
  * alive even when the screen is off (Android would otherwise kill background
- * sockets). Uses a persistent low-priority notification. Updates are NOT
- * polled autonomously: the PC supervisor signals the agent (action "update")
- * to fetch a new build on demand — user decision 2026-12-23.
+ * sockets). Uses a persistent low-priority notification. New builds are
+ * installed manually via ADB (user decision 2026-12-25) -- the app never
+ * checks GitHub for updates.
  *
  * Started by MainActivity (on resume) and BootReceiver (BOOT_COMPLETED).
  */
@@ -26,7 +26,6 @@ class NotificationService : Service() {
     }
 
     private var lanAgent: LanAgent? = null
-    private var updateManager: UpdateManager? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -35,9 +34,7 @@ class NotificationService : Service() {
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
 
-        val um = UpdateManager(applicationContext)
-        updateManager = um
-        lanAgent = LanAgent(applicationContext).also { it.start(um) }
+        lanAgent = LanAgent(applicationContext).also { it.start() }
 
         // Resume trading if the engine was left running (e.g. after service
         // restart or reboot) — the running flag is the single source of truth.
@@ -76,8 +73,6 @@ class NotificationService : Service() {
             android.util.Log.w("NotificationService", "telegram watcher start failed: ${e.message}")
         }
 
-        // No autonomous update polling: the PC supervisor triggers checks via
-        // the LAN agent ("update" action) — battery-friendly by design.
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -104,7 +99,7 @@ class NotificationService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_more)
             .setContentTitle("Bybit Trader agent")
-            .setContentText("LAN agent on port 18501 - updates arrive on supervisor signal$engineState")
+            .setContentText("LAN agent on port 18501$engineState")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()

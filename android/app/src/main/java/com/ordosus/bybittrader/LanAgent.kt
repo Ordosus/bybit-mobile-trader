@@ -16,14 +16,14 @@ import java.net.Socket
  *
  *   POST http://<phone-ip>:18501/command
  *   Header: X-Agent-Secret: <shared secret>
- *   Body:   {"action": "ping" | "status" | "update" | "update_now" | "restart_engine" |
+ *   Body:   {"action": "ping" | "status" | "restart_engine" |
  *            "start_engine" | "stop_engine" | "engine_status" | "signal" |
  *            "watcher_status" | "watcher_probe" | "engine_diag" | "app_version" |
  *            "place_order" | "cancel_order" | "orders" | "set_stop" |
  *            "adopt_positions" | "set_channel_invite"}
  *
- * "update" (alias "update_now") is the supervisor's custom update signal:
- * the phone runs ONE manifest check on demand (no autonomous polling).
+ * New app builds are installed manually via ADB (user decision 2026-12-25):
+ * there is no in-app update machinery and no "update" action.
  *
  * "signal" carries {"action":"signal","signal":{...parsed signal...}} or
  * {"action":"signal","text":"<raw channel post>"}; the engine queues it and
@@ -48,7 +48,7 @@ class LanAgent(private val ctx: Context) {
     private var server: ServerSocket? = null
     private var acceptThread: Thread? = null
 
-    fun start(updateManager: UpdateManager) {
+    fun start() {
         if (running) return
         running = true
         val srv = try {
@@ -64,7 +64,7 @@ class LanAgent(private val ctx: Context) {
                 try {
                     val socket = srv.accept()
                     // Serve in its own short-lived thread; one connection at a time is plenty.
-                    Thread { handleConnection(socket, updateManager) }.apply {
+                    Thread { handleConnection(socket) }.apply {
                         isDaemon = true
                         name = "lan-agent-conn"
                         start()
@@ -80,7 +80,7 @@ class LanAgent(private val ctx: Context) {
         try { server?.close() } catch (_: Exception) { }
     }
 
-    private fun handleConnection(socket: Socket, updateManager: UpdateManager) {
+    private fun handleConnection(socket: Socket) {
         socket.use { s ->
             // java.net.Socket exposes raw streams only — wrap them explicitly.
             val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
@@ -114,7 +114,7 @@ class LanAgent(private val ctx: Context) {
             } else ""
 
             val response = if (method == "POST" && path == "/command") {
-                handleCommand(headers, body, updateManager)
+                handleCommand(headers, body)
             } else {
                 """{"ok": false, "error": "method or path not allowed"}"""
             }
@@ -130,7 +130,7 @@ class LanAgent(private val ctx: Context) {
         }
     }
 
-    private fun handleCommand(headers: Map<String, String>, body: String, updateManager: UpdateManager): String {
+    private fun handleCommand(headers: Map<String, String>, body: String): String {
         // --- secret check (constant-time-ish compare via MessageDigest) ---
         val secretFile = File(ctx.filesDir, "agent_secret.txt")
         if (!secretFile.exists()) return """{"ok": false, "error": "agent secret not configured"}"""
@@ -144,13 +144,6 @@ class LanAgent(private val ctx: Context) {
         val action = try { JSONObject(body).optString("action") } catch (_: Exception) { "" }
         return when (action) {
             "ping" -> """{"ok": true, "action": "ping", "ts": ${System.currentTimeMillis()}}"""
-            "update", "update_now" -> {
-                // Supervisor-triggered update signal: run ONE manifest check on a
-                // background thread (the phone never polls autonomously). Report
-                // acceptance; the outcome arrives as an install notification.
-                Thread { updateManager.pollNow() }.apply { isDaemon = true; start() }
-                """{"ok": true, "action": "$action", "message": "update check scheduled"}"""
-            }
             "restart_engine" -> {
                 if (EngineController.isRunning(ctx)) {
                     EngineController.stop(ctx)
@@ -295,15 +288,17 @@ class LanAgent(private val ctx: Context) {
                 }
             }
             "app_version" -> {
-                // Installed version + live update-process state (user request
-                // 2026-12-24: the PC must see/control the update end-to-end --
-                // trigger via "update", watch progress/state here, verify the
-                // versionCode bump after the user taps install).
+                // Installed version only (ground truth from the package manager;
+                // versionCode is manifest-driven). Updates are manual via ADB,
+                // so there is no update state to report (user decision
+                // 2026-12-25).
                 try {
+                    val pkg = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
                     val out = JSONObject()
                         .put("ok", true)
                         .put("action", "app_version")
-                        .put("app", updateManager.statusJson())
+                        .put("installed_version", pkg.versionCode)
+                        .put("version_name", pkg.versionName ?: "unknown")
                         .put("ts", System.currentTimeMillis())
                     return out.toString()
                 } catch (e: Exception) {

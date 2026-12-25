@@ -1,12 +1,12 @@
 {
-  "version": 17,
-  "updated": "2026-12-24T23:51:59Z",
+  "version": 18,
+  "updated": "2026-12-25T01:01:00Z",
   "min_app_version": 1,
   "components": {
     "android_app": {
-      "version": 17,
+      "version": 18,
       "artifact": "android/bybit-mobile-trader.apk",
-      "sha256": "842a5c3b09f63b3eff0d23572a62699ca6151ca90bbc6389a5cc54d40e73e506"
+      "sha256": ""
     },
     "trader_engine": {
       "version": 1,
@@ -22,5 +22,5 @@
       ]
     }
   },
-  "notes": "Phone agent compares this manifest version against its installed version; on supervisor signal (LAN action \"update\") it downloads and installs listed components. sha256 is auto-filled by CI after each build ([skip ci] commit) - never edit manifests by hand on the phone side."
+  "notes": "Version registry only. The phone app no longer reads this manifest -- installs are manual via ADB (user decision 2026-12-25; releases v9-v17 were deleted, v8 is the last pre-strip release). CI tags release v<components.android_app.version> with the built APK (APK bucket for PC download) and auto-fills sha256 after each build ([skip ci] commit) for download verification."
 }

@@ -3,12 +3,13 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-// Release version is driven by update/manifest.json (components.android_app.version),
-// which trigger-update.ps1 bumps before each CI build. The APK's versionCode MUST
-// track it: UpdateManager compares the RUNNING app's versionCode against the
-// manifest to decide "update available" — a constant versionCode 1 made that
-// comparison impossible and left the update banner stuck on an already-installed
-// version. Falls back to 1 if the manifest can't be read (local dev builds).
+// Version is driven by update/manifest.json (components.android_app.version),
+// bumped for every build. The APK's versionCode MUST increase with each build:
+// installs are manual via ADB (`adb install -r`), and Android refuses to
+// replace an existing install with a LOWER versionCode. The manifest is NOT
+// read by the app itself (update machinery removed 2026-12-25) -- it is just
+// the version registry CI tags releases with. Falls back to 1 if the manifest
+// can't be read (local dev builds).
 def manifestVersion = 1
 def manifestFile = file("../../update/manifest.json")
 if (manifestFile.exists()) {
@@ -33,8 +34,8 @@ android {
             // Pinned keystore (android/debug.keystore — generated and committed
             // ONCE by CI on the first build, then reused by every run). All CI
             // builds share ONE APK signature, which is REQUIRED for
-            // supervisor-pushed updates: Android refuses to reinstall over an
-            // existing install when signatures differ, and uninstalling would
+            // `adb install -r` over an existing install: Android refuses to
+            // reinstall when signatures differ, and uninstalling would
             // wipe the TDLib session, agent secret and trader state.
             storeFile file("../debug.keystore") // keystore pinned at android/debug.keystore (one level up from this module)
             storePassword "android"
@@ -63,7 +64,7 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.core:core-ktx:1.13.1' // FileProvider, ContextCompat
+    implementation 'androidx.core:core-ktx:1.13.1' // NotificationCompat, ContextCompat
     implementation 'androidx.appcompat:appcompat:1.7.0'
     // TDLib: prebuilt native Telegram engine + Coroutines/Flow wrapper (approved by user).
     // ktx pulls kotlinx-coroutines transitively (approved).
