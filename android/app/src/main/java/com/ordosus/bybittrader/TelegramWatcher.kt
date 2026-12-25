@@ -138,13 +138,13 @@ class TelegramWatcher(private val ctx: Context) {
         try {
             val result = kotlinx.coroutines.runBlocking {
                 kotlinx.coroutines.withTimeout(15_000L) {
-                    // v19: v1-v8 connection method (user directive 2026-12-25)
-                    // -- GetChatHistory DIRECTLY. The v13/v16 GetChat
-                    // pre-check fails "Chat not found" on a session where
-                    // TDLib knows the SUPERGROUP but has no Chat object
-                    // (GetSupergroupFullInfo succeeds while GetChat fails --
-                    // observed on the v18 fresh install), and that gate
-                    // blocked the history fetch from ever running.
+                    // v20: restore v14 materialization (user choice
+                    // 2026-12-25 15:25+02: import the existing invite link
+                    // -- not a re-invite). The v19 direct GetChatHistory
+                    // alone cannot fix a session that has never seen the
+                    // channel: a cold cache makes the history fetch fail
+                    // "Chat not found" until the Chat object exists.
+                    materializeChannel(c)
                     c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 5, false))
                 }
             }
@@ -419,6 +419,29 @@ class TelegramWatcher(private val ctx: Context) {
 
 
     /**
+     * v14/v20: materialize the watched channel so GetChatHistory and the
+     * update loop can work. GetChat is the fast path (works once TDLib has
+     * synced the chat). When it fails, fall back to the saved invite link:
+     * the channel is PRIVATE (no username), so a fresh install's TDLib
+     * session never sees it until the invite is imported -- on the
+     * 2026-12-24 install this left "Chat not found" forever even after the
+     * v13 GetChat fix (GetChat only reads the LOCAL cache; it cannot fetch
+     * an unknown chat from the server). ImportTelegramInviteLink
+     * materializes the chat from the server and returns it even when the
+     * account is already a member (no re-invite is created).
+     */
+    private suspend fun materializeChannel(c: TdClient) {
+        try {
+            c.send(TdApi.GetChat(CHANNEL_ID))
+        } catch (e: Exception) {
+            val link = savedInvite(ctx) ?: throw e // nothing configured to fix it
+            Log.i(TAG, "GetChat failed (${e.message}); importing channel invite")
+            c.send(TdApi.ImportTelegramInviteLink(link))
+            c.send(TdApi.GetChat(CHANNEL_ID)) // rethrows if the import did not stick
+        }
+    }
+
+    /**
      * First transition to Ready with no stored baseline: fetch recent channel
      * history and store the newest message id, so historical posts are never
      * traded on. Mirrors scan_signals.py --init.
@@ -431,13 +454,12 @@ class TelegramWatcher(private val ctx: Context) {
         // -- the ARKM signal was missed this way (2026-12-24).
         if (stateFile.exists() && readLastId() > 0L) return
         try {
-            // v19: v1-v8 connection method (user directive 2026-12-25) --
-            // GetChatHistory DIRECTLY, no GetChat pre-check. The gate added
-            // in v13/v16 throws "Chat not found" on a session where TDLib
-            // knows the SUPERGROUP but has no Chat object (GetSupergroup-
-            // FullInfo succeeds while GetChat fails -- observed on the v18
-            // fresh install), blocking the history fetch forever (last_id
-            // stuck at 0).
+            // v20: restore v14 materialization before reading history (GetChat
+            // fast path, invite-import fallback -- see materializeChannel).
+            // The v19 direct GetChatHistory alone cannot fix a cold session:
+            // the Chat object must exist first, and for a private channel the
+            // only way to create it is the invite import.
+            materializeChannel(c)
             val result = c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 100, false))
             val msgs = result.messages
             if (msgs != null && msgs.isNotEmpty()) {
