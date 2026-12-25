@@ -426,9 +426,12 @@ class TelegramWatcher(private val ctx: Context) {
      * session never sees it until the invite is imported -- on the
      * 2026-12-24 install this left "Chat not found" forever even after the
      * v13 GetChat fix (GetChat only reads the LOCAL cache; it cannot fetch
-     * an unknown chat from the server). ImportTelegramInviteLink
-     * materializes the chat from the server and returns it even when the
-     * account is already a member (no re-invite is created).
+     * an unknown chat from the server). The tdlib-android 0.1.6 TdApi has no
+     * ImportTelegramInviteLink class; the invite-join function is
+     * JoinChatByInviteLink (verified in the 0.1.6 classes.jar -- the same
+     * name v15 shipped with). It materializes the chat from the server and
+     * returns it even when the account is already a member (no re-invite is
+     * created).
      */
     private suspend fun materializeChannel(c: TdClient) {
         try {
@@ -436,7 +439,7 @@ class TelegramWatcher(private val ctx: Context) {
         } catch (e: Exception) {
             val link = savedInvite(ctx) ?: throw e // nothing configured to fix it
             Log.i(TAG, "GetChat failed (${e.message}); importing channel invite")
-            c.send(TdApi.ImportTelegramInviteLink(link))
+            c.send(TdApi.JoinChatByInviteLink(link))
             c.send(TdApi.GetChat(CHANNEL_ID)) // rethrows if the import did not stick
         }
     }
