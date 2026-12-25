@@ -138,10 +138,13 @@ class TelegramWatcher(private val ctx: Context) {
         try {
             val result = kotlinx.coroutines.runBlocking {
                 kotlinx.coroutines.withTimeout(15_000L) {
-                    // v16: channel-ID-only (GetChat local-cache read); a chat
-                    // TDLib has never seen makes GetChatHistory fail "Chat not
-                    // found" -- reported honestly, no invite fallback.
-                    materializeChannel(c)
+                    // v19: v1-v8 connection method (user directive 2026-12-25)
+                    // -- GetChatHistory DIRECTLY. The v13/v16 GetChat
+                    // pre-check fails "Chat not found" on a session where
+                    // TDLib knows the SUPERGROUP but has no Chat object
+                    // (GetSupergroupFullInfo succeeds while GetChat fails --
+                    // observed on the v18 fresh install), and that gate
+                    // blocked the history fetch from ever running.
                     c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 5, false))
                 }
             }
@@ -356,6 +359,12 @@ class TelegramWatcher(private val ctx: Context) {
             when (update) {
                 is TdApi.UpdateAuthorizationState -> handleAuthState(c, update.authorizationState)
                 is TdApi.UpdateNewMessage -> handleNewMessage(update.message)
+                // TDLib delivers channel/supergroup messages as
+                // UpdateNewChannelMessage (UpdateNewMessage covers private
+                // chats and basic groups); without this branch, channel posts
+                // never reach handleNewMessage even after the channel
+                // materializes.
+                is TdApi.UpdateNewChannelMessage -> handleNewMessage(update.message)
             }
         }
     }
@@ -410,16 +419,6 @@ class TelegramWatcher(private val ctx: Context) {
         }
     }
 
-    /**
-     * v16: channel-ID-only per user directive (2026-12-25) -- the invite-link
-     * fallback is gone. GetChat reads TDLib's LOCAL cache: it works whenever
-     * the session has the chat synced (the same path the older versions used
-     * successfully). If TDLib has never seen this channel, this throws
-     * "Chat not found" and the caller reports it honestly.
-     */
-    private suspend fun materializeChannel(c: TdClient) {
-        c.send(TdApi.GetChat(CHANNEL_ID))
-    }
 
     /**
      * First transition to Ready with no stored baseline: fetch recent channel
@@ -434,10 +433,13 @@ class TelegramWatcher(private val ctx: Context) {
         // -- the ARKM signal was missed this way (2026-12-24).
         if (stateFile.exists() && readLastId() > 0L) return
         try {
-            // v16: channel-ID-only (GetChat local-cache read) before reading
-            // history -- the same path the older versions used. A chat TDLib
-            // has never seen throws "Chat not found" here (reported honestly).
-            materializeChannel(c)
+            // v19: v1-v8 connection method (user directive 2026-12-25) --
+            // GetChatHistory DIRECTLY, no GetChat pre-check. The gate added
+            // in v13/v16 throws "Chat not found" on a session where TDLib
+            // knows the SUPERGROUP but has no Chat object (GetSupergroup-
+            // FullInfo succeeds while GetChat fails -- observed on the v18
+            // fresh install), blocking the history fetch forever (last_id
+            // stuck at 0).
             val result = c.send(TdApi.GetChatHistory(CHANNEL_ID, 0L, 0, 100, false))
             val msgs = result.messages
             if (msgs != null && msgs.isNotEmpty()) {
