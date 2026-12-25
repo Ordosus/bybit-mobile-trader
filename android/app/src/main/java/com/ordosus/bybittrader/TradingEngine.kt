@@ -166,18 +166,25 @@ class TradingEngine(private val ctx: Context) {
 
     // --------------------------------------------------------------- numbers
 
-    /** Python `int(x)` truncation toward zero, then * step. */
+    /** Python `int(x)` truncation toward zero, then * step. BigDecimal
+     *  path: the double multiply (n * step) emitted IEEE dust (17*0.1 =
+     *  1.7000000000000002) that Bybit rejects with retCode 10001 "Qty
+     *  invalid" -- the ICP ladder silently never placed on 12-24/25. */
     private fun floorToStep(x: Double, step: Double): Double {
-        val n = (x / step).toInt()
-        return n.toDouble() * step
+        val bd = java.math.BigDecimal.valueOf(x)
+        val bs = java.math.BigDecimal.valueOf(step)
+        val n = bd.divide(bs, 0, java.math.RoundingMode.FLOOR)
+        return n.multiply(bs).toDouble()
     }
 
-    /** Python `round(x / step) * step` (kotlin round is half-away-from-zero;
-     *  Python's banker's rounding differs only at an exact .5 — unreachable
-     *  here given float dust). */
+    /** Python `round(x / step) * step`, BigDecimal-exact: snapped values
+     *  are clean decimals (roundToStep(1.7, 0.1) -> 1.7, never
+     *  1.7000000000000002), so fmtNum sends lot-valid qty strings. */
     private fun roundToStep(x: Double, step: Double): Double {
-        val n = round(x / step)
-        return n * step
+        val bd = java.math.BigDecimal.valueOf(x)
+        val bs = java.math.BigDecimal.valueOf(step)
+        val n = bd.divide(bs, 0, java.math.RoundingMode.HALF_UP)
+        return n.multiply(bs).toDouble()
     }
 
     /** Price snapped to the tick size (every limit order + trading-stop in
