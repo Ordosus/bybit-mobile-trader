@@ -358,13 +358,11 @@ class TelegramWatcher(private val ctx: Context) {
             lastUpdateType = update.javaClass.simpleName
             when (update) {
                 is TdApi.UpdateAuthorizationState -> handleAuthState(c, update.authorizationState)
+                // v19 rebuild: the tdlib-android 0.1.6 TdApi has NO
+                // UpdateNewChannelMessage class -- the first v19 build failed
+                // to compile on it. Channel/supergroup handling stays exactly
+                // as in v1-v8 (this single branch), which is what worked.
                 is TdApi.UpdateNewMessage -> handleNewMessage(update.message)
-                // TDLib delivers channel/supergroup messages as
-                // UpdateNewChannelMessage (UpdateNewMessage covers private
-                // chats and basic groups); without this branch, channel posts
-                // never reach handleNewMessage even after the channel
-                // materializes.
-                is TdApi.UpdateNewChannelMessage -> handleNewMessage(update.message)
             }
         }
     }
