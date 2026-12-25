@@ -68,7 +68,7 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     // TDLib: prebuilt native Telegram engine + Coroutines/Flow wrapper (approved by user).
     // ktx pulls kotlinx-coroutines transitively (approved).
-    implementation("io.github.tdlib-android:core:0.1.6")
-    implementation("io.github.tdlib-android:ktx:0.1.6")
+    implementation("io.github.tdlib-android:core:0.1.7")
+    implementation("io.github.tdlib-android:ktx:0.1.7")
     // Everything else stays built-in: JSON = org.json.
 }

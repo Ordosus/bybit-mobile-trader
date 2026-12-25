@@ -1,10 +1,10 @@
 {
-  "version": 20,
+  "version": 21,
   "updated": "2026-12-25T13:38:00Z",
   "min_app_version": 1,
   "components": {
     "android_app": {
-      "version": 20,
+      "version": 21,
       "artifact": "android/bybit-mobile-trader.apk",
       "sha256": "2a864b69ecac22abc1045a0007a0367a595db32d1600b5d786035785c60b0789"
     },
