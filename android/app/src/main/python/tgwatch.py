@@ -194,6 +194,8 @@ async def _newest_id(entity):
 
 
 async def _scan_once():
+    global _entity  # assigning below makes it local without this (UnboundLocalError
+    # on the read -- proven on-device, v22 build 5)
     if _entity is None:
         # Channel not resolved yet (first attempt failed or never ran):
         # retry resolution every cycle so transient failures self-heal.
@@ -371,6 +373,7 @@ def probe():
 
 
 async def _rebaseline():
+    global _entity
     try:
         entity = await _resolve_channel()
         _entity = entity
