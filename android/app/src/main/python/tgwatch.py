@@ -140,9 +140,11 @@ async def _sleep_checked(seconds):
 # --- Telethon login callbacks (all may be coroutines; Telethon awaits them) --
 
 async def _phone_provider():
-    saved = _saved_phone()
-    if saved:
-        return saved
+    # Always show the phone field first (user request 2026-12-27: the number
+    # must be entered manually). The auth screen pre-fills the saved number,
+    # so this is usually a single confirm-submit. Auto-submitting the saved
+    # number instead would hide the phone field AND ask Telegram for a code
+    # on every app start (FloodWait risk).
     _set("AWAITING_PHONE")
     return await _await_input(_q_phone)
 

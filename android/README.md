@@ -25,7 +25,7 @@ the LAN for status and engine control.
 | `NotificationService.kt` | Foreground service (persistent low-priority notification) keeping LanAgent + the Telegram watcher alive when the screen is off. `START_STICKY`. |
 | `BootReceiver.kt` | Restarts the service on `BOOT_COMPLETED`. |
 | `SettingsActivity.kt` | Credentials setup screen (see below). |
-| `TelegramWatcher.kt` + `TelegramAuthActivity.kt` + `SignalParser.kt` + `app/src/main/python/tgwatch.py` | Standalone Telegram watcher — **Telethon on Chaquopy** (v22+). Python owns the session, login flow and channel transport (get_entity-by-id resolves the private channel server-side; the saved invite link is the fallback); Kotlin keeps parsing (SignalParser), baseline dedupe, `channel_log.jsonl` / `telegram_state.json` and engine routing — the watcher's public API is unchanged, so the auth screen / service / LAN agent needed no edits. One-time interactive login (phone number + confirmation code, auto-submitted from `filesDir/telegram_phone.txt`) from the dashboard menu; the Telethon session persists in `filesDir/tg_session.session`. Channel posts are parsed and fed to the engine while it runs. |
+| `TelegramWatcher.kt` + `TelegramAuthActivity.kt` + `SignalParser.kt` + `app/src/main/python/tgwatch.py` | Standalone Telegram watcher — **Telethon on Chaquopy** (v22+). Python owns the session, login flow and channel transport (the saved invite link resolves the private channel server-side -- a bare channel id is a cache-only lookup in Telethon); Kotlin keeps parsing (SignalParser), baseline dedupe, `channel_log.jsonl` / `telegram_state.json` and engine routing — the watcher's public API is unchanged, so the auth screen / service / LAN agent needed no edits. Interactive login (phone number + confirmation code; the saved number is pre-filled from `filesDir/telegram_phone.txt` and submitted manually) from the dashboard menu; the Telethon session persists in `filesDir/tg_session.session`. Channel posts are parsed and fed to the engine while it runs. |
 
 ## Installing on the phone (manual, via ADB)
 
@@ -58,10 +58,11 @@ permission and the FileProvider were all removed.
    secret, the LAN agent secret and (optionally) the channel invite link in
    Settings, and complete the one-time Telegram login.
 5. One-time Telegram login: menu → **Telegram login / status** → enter the
-   phone number → enter the code Telegram sends (2FA password if the account
-   has one). The number is persisted and auto-submitted on later starts.
-   Note: v22+ runs Telethon, so the first v22 install needs the login code
-   re-entered once — the old TDLib session is not reusable.
+   phone number → submit → enter the code Telegram sends (2FA password if
+   the account has one). The number is persisted and pre-filled on the auth
+   screen on later starts (submitted manually each time). Note: v22+ runs
+   Telethon, so the first v22 install needs the login code re-entered once
+   — the old TDLib session is not reusable.
 6. Start the engine from the dashboard (or the PC via LAN `start_engine`).
    The watcher runs independently in the foreground service.
 
