@@ -6,7 +6,7 @@
     "android_app": {
       "version": 22,
       "artifact": "android/bybit-mobile-trader.apk",
-      "sha256": "8b2f8dc1aff231995b4ef6bd80abdf2425566be572ff84d9779f92452d409e48"
+      "sha256": "31e517f8e4e1283eaeee6b3f917228ff98c17fab5634d5ce402461d392d4a197"
     },
     "trader_engine": {
       "version": 1,
