@@ -59,11 +59,12 @@ class NotificationService : Service() {
         // Non-signal posts (CLOSE / TAKE / stop updates / channel chatter):
         // the engine classifies them itself, exactly like the PC trader which
         // consumes every channel record.
-        watcher.onText = { text, msgId ->
+        watcher.onText = { text, msgId, dateIso ->
             if (EngineController.isRunning(applicationContext)) {
                 val rec = JSONObject()
                     .put("text", text)
                     .put("msg_id", msgId)
+                    .put("date", dateIso) // freshness guard needs the post date
                 EngineController.engine(applicationContext).ingestSignal(rec)
             }
         }

@@ -47,7 +47,7 @@ class TelegramWatcher(private val ctx: Context) {
     /** Raw text of NON-signal channel posts (update / close / take / ad posts).
      *  The engine classifies these itself (handleUpdateText), mirroring the PC
      *  trader which consumes every channel record, not just signals. */
-    var onText: ((String, Long) -> Unit)? = null
+    var onText: ((String, Long, String) -> Unit)? = null
 
     @Volatile
     var authState: AuthState = AuthState.NOT_STARTED
@@ -308,7 +308,7 @@ class TelegramWatcher(private val ctx: Context) {
                 // Non-signal post: hand the raw text to the engine's
                 // update-post handler (CLOSE / TAKE / stop updates / ads).
                 try {
-                    onText?.invoke(text, msgId)
+                    onText?.invoke(text, msgId, dateIso)
                 } catch (e: Exception) {
                     Log.e(TAG, "onText callback failed", e)
                 }

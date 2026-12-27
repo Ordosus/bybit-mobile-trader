@@ -719,7 +719,15 @@ class TradingEngine(private val ctx: Context) {
         tail.forEach { arr.put(it) }
         o.put("recent_audit_log", arr)
         o.put("pending_queue", synchronized(pending) { pending.size })
-        o.put("tracked_positions", st.getJSONObject("positions").length())
+        val posObj = st.getJSONObject("positions")
+        o.put("tracked_positions", posObj.length())
+        var marked = 0
+        val posIt = posObj.keys()
+        while (posIt.hasNext()) {
+            val pj = posObj.optJSONObject(posIt.next()) ?: continue
+            if (pj.optBoolean("needs_user_opinion")) marked++
+        }
+        o.put("needs_user_opinion_positions", marked)
         o.put("state_file_exists", stateFile.exists())
         o.put("ts", System.currentTimeMillis())
         return o
@@ -733,6 +741,10 @@ class TradingEngine(private val ctx: Context) {
                 val sigJson = j.optJSONObject("signal")
                 if (sigJson != null) {
                     val sig = signalFromJson(sigJson)
+                    if (sig != null && isStale(sigJson.optString("date", ""))) {
+                        log("stale_signal_skipped", "pair" to sig.pair, "date" to sigJson.optString("date", ""))
+                        continue
+                    }
                     if (sig != null) {
                         val sym = sig.symbol()
                         if (st.getJSONObject("positions").has(sym)) {
@@ -745,6 +757,10 @@ class TradingEngine(private val ctx: Context) {
                     val text = j.optString("text", "")
                     if (text.isNotEmpty()) {
                         val sig = parseSignalText(text)
+                        if (sig != null && isStale(j.optString("date", ""))) {
+                            log("stale_signal_skipped", "pair" to sig.pair, "date" to j.optString("date", ""))
+                            continue
+                        }
                         if (sig != null) {
                             val sym = sig.symbol()
                             if (st.getJSONObject("positions").has(sym)) {
@@ -754,7 +770,7 @@ class TradingEngine(private val ctx: Context) {
                             }
                         } else {
                             // not a signal — classify as channel update post
-                            handleUpdateText(text, j.optLong("msg_id", 0L))
+                            handleUpdateText(text, j.optLong("msg_id", 0L), j.optString("date", ""))
                         }
                     }
                 }
@@ -897,14 +913,123 @@ class TradingEngine(private val ctx: Context) {
         return false
     }
 
+    /** Posts and signals older than one hour (user rule 2026-12-27): after
+     *  downtime or an outage the channel backlog must not fire stale trades.
+     *  Unparseable dates fall through (act) rather than silently dropping. */
+    private fun isStale(dateIso: String): Boolean {
+        if (dateIso.isEmpty()) return false
+        val ts = try {
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).parse(dateIso)?.time
+        } catch (e: Exception) {
+            null
+        } ?: return false
+        return System.currentTimeMillis() - ts > 3_600_000L
+    }
+
+    /** Partial-take-profit post (user rule 2026-12-27): fresh post naming the
+     *  pair + a quarter of the position + profit -> market reduce-only close of
+     *  the rung qty (lot-aligned), then fee-adjusted break-even SL (standing
+     *  FEE_BUFFER rule) with be_done + resting DCA cancel. Losing position,
+     *  off-ladder fraction (half/third) or any failure -> needs_user_opinion
+     *  on the tracked record for the supervising session to ask the user. */
+    private fun handlePartialTake(sig: JSONObject, msgId: Long) {
+        val sym = sig.optString("pair").replace("/", "")
+        val positions = st.getJSONObject("positions")
+        val p = positions.optJSONObject(sym)
+        if (p == null) {
+            log("partial_take_no_position", "msg_id" to msgId, "pair" to sym)
+            return
+        }
+        val frac = sig.optDouble("fraction", 0.25)
+        if (frac != 0.25) {
+            // off-ladder size (half / third posts): not the last TP rung -- ask
+            p.put("needs_user_opinion", true)
+            saveState()
+            log("partial_take_marked_off_ladder", "msg_id" to msgId, "symbol" to sym, "fraction" to frac)
+            return
+        }
+        // profit gate: exchange-side unrealised PnL (price move + fees included)
+        val profitable = try {
+            val list = client.getPositions(sym)
+            (list.firstOrNull()?.optDouble("unrealisedPnl", 0.0) ?: 0.0) > 0.0
+        } catch (e: Exception) {
+            log("partial_take_profit_check_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+            false
+        }
+        if (!profitable) {
+            p.put("needs_user_opinion", true)
+            saveState()
+            log("partial_take_marked_losing", "msg_id" to msgId, "symbol" to sym)
+            return
+        }
+        val qtyStep = qtyStepOf(sym)
+        val qty = roundToStep(kotlin.math.abs(p.optDouble("qty", 0.0)) * 0.25, qtyStep)
+        if (qty < qtyStep) {
+            p.put("needs_user_opinion", true)
+            saveState()
+            log("partial_take_marked_no_qty", "msg_id" to msgId, "symbol" to sym)
+            return
+        }
+        val side = p.optString("side")
+        val closeSide = if (side == "LONG") "Sell" else "Buy"
+        val r = placeOrderSafe(sym, closeSide, "Market", fmtNum(qty), null, true)
+        if (!r.ok) {
+            p.put("needs_user_opinion", true)
+            saveState()
+            log("partial_take_order_failed", "msg_id" to msgId, "symbol" to sym, "err" to r.msg.take(120))
+            return
+        }
+        log("partial_take_closed", "msg_id" to msgId, "symbol" to sym,
+            "side" to closeSide, "qty" to fmtNum(qty), "orderId" to (r.orderId ?: ""))
+        // BE gate: fee-adjusted break-even only when the quarter trade went
+        // through on a profitable position (user rule 2026-12-27).
+        val targets = posTargets(p)
+        val far = if (side == "LONG") targets.maxOrNull() ?: 0.0 else targets.minOrNull() ?: 0.0
+        val avg = if (!p.isNull("avg_px")) p.optDouble("avg_px", 0.0) else tickerPrice(sym)
+        val bePx = if (side == "LONG") avg * (1.0 + FEE_BUFFER) else avg * (1.0 - FEE_BUFFER)
+        val rc = setProtect(sym, bePx, far)
+        if (rc == 0) {
+            p.put("be_done", true)
+            val dcaOrderId = dcaIdOf(p)
+            if (dcaOrderId.isNotEmpty()) {
+                try {
+                    client.cancelOrder(sym, dcaOrderId)
+                    p.put("dca_order_id", JSONObject.NULL)
+                    log("dca_cancelled_first_target", "symbol" to sym)
+                } catch (e: Exception) {
+                    log("dca_cancel_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+                }
+            }
+            saveState()
+            log("sl_breakeven_moved", "symbol" to sym, "price" to bePx, "source" to "partial_take")
+        } else {
+            p.put("needs_user_opinion", true)
+            saveState()
+            log("partial_take_be_failed", "msg_id" to msgId, "symbol" to sym)
+        }
+    }
+
     /** handle_updates: Стоп:<price> moves all stops; CLOSE stems market-close
      *  everything; TAKE stems cut 25% of the single open position; AD stems
      *  and unrelated posts are logged only. */
-    private fun handleUpdateText(text: String, msgId: Long) {
+    private fun handleUpdateText(text: String, msgId: Long, dateIso: String) {
         val low = text.lowercase()
+        // Freshness guard (user rule 2026-12-27): posts older than one hour are
+        // never acted on -- the channel backlog after downtime must not fire.
+        if (isStale(dateIso)) {
+            log("stale_post_skipped", "msg_id" to msgId, "date" to dateIso)
+            return
+        }
         val positions = st.getJSONObject("positions")
         if (AD_WORDS.any { low.contains(it) }) {
             log("post_skipped_ad", "msg_id" to msgId)
+            return
+        }
+        // Profit-update posts (user rule 2026-12-27): routed before the
+        // trade-like gate so fraction/profit wording alone reaches them.
+        val upd = SignalParser.parseUpdatePost(text, msgId, dateIso)
+        if (upd != null) {
+            handlePartialTake(upd, msgId)
             return
         }
         val tradeLike = mentionsOpen(text) || (positions.length() == 1 && text.length < 250)

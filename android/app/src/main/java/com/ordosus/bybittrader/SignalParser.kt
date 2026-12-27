@@ -85,4 +85,49 @@ object SignalParser {
             .mapNotNull { it.replace(",", ".").toDoubleOrNull() }
         return if (nums.isEmpty()) null else nums
     }
+
+    // Profit-update posts (user rule 2026-12-27): pair+side header plus a
+    // take-profit fraction word ("Фиксирую еще четверть позиции") or a profit
+    // figure ("Профит: +62%"). Entry/Mark price lines are captured when present
+    // in the TEXT; chart cards posted as images are not OCR'd (see AGENTS.md).
+    private val FRACTION_RE =
+        Regex("(?i)фиксир\\w*\\s+(?:еще|ещё)\\s*(четверть|половину|треть)")
+    private val PROFIT_RE = Regex("(?i)профит\\s*:\\s*([+-]?\\d+(?:[.,]\\d+)?)\\s*%")
+    private val ENTRY_PRICE_RE = Regex("(?i)entry\\s+price\\s*:\\s*([\\d.,]+)")
+    private val MARK_PRICE_RE = Regex("(?i)mark\\s+price\\s*:\\s*([\\d.,]+)")
+
+    /**
+     * Parse a profit-update / partial-take-profit post. Returns
+     * {"kind":"partial_take","pair","side","fraction"?,"profit_pct"?,"entry"?,
+     *  "mark"?,"msg_id","date"} or null when the text is neither such a post.
+     */
+    fun parseUpdatePost(text: String, msgId: Long, dateIso: String): JSONObject? {
+        val t = text.replace("*", "")
+        val m = HEADER_RE.find(t) ?: return null
+        val frac = FRACTION_RE.find(t)
+        val prof = PROFIT_RE.find(t)
+        if (frac == null && prof == null) return null
+        val sig = JSONObject()
+        sig.put("kind", "partial_take")
+        sig.put("pair", "${m.groupValues[1]}/${m.groupValues[2]}")
+        sig.put("side", m.groupValues[3].uppercase())
+        frac?.let {
+            val w = it.groupValues[1]
+            sig.put("fraction", when (w) {
+                "четверть" -> 0.25
+                "половину" -> 0.5
+                "треть" -> 1.0 / 3.0
+                else -> 0.0
+            })
+        }
+        prof?.let {
+            val v = it.groupValues[1].replace(",", ".").toDoubleOrNull()
+            if (v != null) sig.put("profit_pct", v)
+        }
+        ENTRY_PRICE_RE.find(t)?.let { sig.put("entry", it.groupValues[1].replace(",", ".")) }
+        MARK_PRICE_RE.find(t)?.let { sig.put("mark", it.groupValues[1].replace(",", ".")) }
+        sig.put("msg_id", msgId)
+        sig.put("date", dateIso)
+        return sig
+    }
 }
