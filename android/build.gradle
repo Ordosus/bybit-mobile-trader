@@ -1,9 +1,15 @@
-// Root build file. Dependencies stay minimal: AGP + Kotlin plugin only.
-// The app module uses only androidx.core (NotificationCompat, ContextCompat) and
-// androidx.appcompat — plus the Kotlin stdlib. JSON is parsed with the
-// built-in org.json; polling runs on plain threads + Handler (no coroutines
-// library, no androidx.work), to satisfy the "no external deps" constraint.
+// Root build file. Dependencies stay minimal: AGP + Kotlin plugin + Chaquopy.
+// The app module uses only androidx.core (NotificationCompat, ContextCompat)
+// and androidx.appcompat — plus the Kotlin stdlib and the Chaquopy Python
+// runtime (the Telegram watcher is Telethon-on-Chaquopy since v22; TDLib was
+// removed). JSON is parsed with the built-in org.json; polling runs on plain
+// threads + Handler (no coroutines library, no androidx.work).
 plugins {
     id 'com.android.application' version '8.1.4' apply false
     id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+    // Chaquopy: embedded Python runtime carrying the Telethon Telegram
+    // watcher (app/src/main/python/tgwatch.py). v22+ (user request
+    // 2026-12-27: replace TDLib, whose fresh sessions can never materialize
+    // a private channel).
+    id 'com.chaquo.python' version '17.2.0' apply false
 }

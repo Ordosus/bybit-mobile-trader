@@ -24,4 +24,17 @@
     <string name="msg_saved">Saved.</string>
     <string name="menu_settings">Settings</string>
     <string name="menu_telegram">Telegram login / status</string>
+
+    <!-- Watcher connection row (v22, user request 2026-12-27) -->
+    <string name="watcher_stopped">Telegram watcher: stopped</string>
+    <string name="watcher_connecting">Telegram: connecting…</string>
+    <string name="watcher_await_phone">Telegram: waiting for phone number — open Telegram login / status</string>
+    <string name="watcher_await_code">Telegram: waiting for the login code — open Telegram login / status</string>
+    <string name="watcher_await_password">Telegram: 2FA password needed — open Telegram login / status</string>
+    <string name="watcher_ready_channel">Telegram: watching channel — msg #%1$d, scanned %2$s ago</string>
+    <string name="watcher_ready_no_channel">Telegram: connected — channel not resolved yet</string>
+    <string name="watcher_state_fmt">Telegram: %1$s</string>
+
+    <!-- Overall PnL row (v22) -->
+    <string name="pnl_total_fmt">PnL (open): realized %1$s · unrealized %2$s · total %3$s USDT</string>
 </resources>

@@ -32,6 +32,14 @@
             android:layout_marginTop="4dp"
             android:textColor="#EEEEEE" />
 
+        <!-- Telegram watcher connection state (v22, user request 2026-12-27) -->
+        <TextView
+            android:id="@+id/tv_watcher"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="#EEEEEE" />
+
         <TextView
             android:id="@+id/tv_updated"
             android:layout_width="wrap_content"
@@ -45,6 +53,14 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:orientation="vertical" />
+
+        <!-- Overall PnL of the open (tracked) positions (v22) -->
+        <TextView
+            android:id="@+id/tv_pnl"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:textColor="#EEEEEE" />
 
         <LinearLayout
             android:layout_width="match_parent"

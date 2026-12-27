@@ -19,7 +19,8 @@ import java.util.Locale
  * Stats dashboard (classic Views — no Compose).
  *
  * - Wallet balance, open positions (symbol, side, qty, open TPs, realized PnL,
- *   unrealized PnL), engine status, last-updated time.
+ *   unrealized PnL), overall PnL of the open (tracked) positions, Telegram
+ *   watcher connection state, engine status, last-updated time.
  * - Refresh button (immediate pull), Start/Stop engine button,
  *   hidden Settings entry (top-right menu) for credentials.
  * - New builds are installed manually via ADB (user decision 2026-12-25):
@@ -37,8 +38,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvBalance: TextView
     private lateinit var tvEngine: TextView
+    private lateinit var tvWatcher: TextView
     private lateinit var tvUpdated: TextView
     private lateinit var llPositions: LinearLayout
+    private lateinit var tvPnl: TextView
     private lateinit var btnEngine: Button
 
     private val pollIntervalVisible = 60_000L
@@ -64,8 +67,10 @@ class MainActivity : AppCompatActivity() {
 
         tvBalance = findViewById(R.id.tv_balance)
         tvEngine = findViewById(R.id.tv_engine)
+        tvWatcher = findViewById(R.id.tv_watcher)
         tvUpdated = findViewById(R.id.tv_updated)
         llPositions = findViewById(R.id.ll_positions)
+        tvPnl = findViewById(R.id.tv_pnl)
         btnEngine = findViewById(R.id.btn_engine)
 
         findViewById<Button>(R.id.btn_refresh).setOnClickListener { refreshData() }
@@ -161,6 +166,22 @@ class MainActivity : AppCompatActivity() {
                 tpCounts[sym] = n
             }
 
+            // Telegram watcher connection state (user request 2026-12-27):
+            // local read of the shared watcher -- auth state, channel
+            // resolution, newest message id, scan age. No network involved.
+            val watcher = TelegramWatcher.get(this)
+            val (watcherLine, watcherColor) = buildWatcherLine(watcher)
+
+            // Overall PnL of the open (tracked) positions (user request
+            // 2026-12-27): sum the per-position realized + unrealized figures
+            // already shown in the table.
+            var realizedSum = 0.0
+            var unrealizedSum = 0.0
+            for (p in positions) {
+                realizedSum += p.optString("cumRealisedPnl", "0").toDoubleOrNull() ?: 0.0
+                unrealizedSum += p.optString("unrealisedPnl", "0").toDoubleOrNull() ?: 0.0
+            }
+
             val wallet = walletJson
             val positionsCopy = positions
             val err = error
@@ -193,6 +214,21 @@ class MainActivity : AppCompatActivity() {
                                 else getString(R.string.engine_stopped)
                 btnEngine.text = if (engine) getString(R.string.stop_engine)
                                  else getString(R.string.start_engine)
+
+                // Watcher connection row (v22).
+                tvWatcher.text = watcherLine
+                tvWatcher.setTextColor(watcherColor)
+
+                // Overall PnL row (v22). Empty while the API call is failing.
+                if (err == null && wallet != null) {
+                    tvPnl.text = getString(
+                        R.string.pnl_total_fmt,
+                        fmtSigned(realizedSum), fmtSigned(unrealizedSum), fmtSigned(realizedSum + unrealizedSum))
+                    tvPnl.setTextColor(
+                        if (unrealizedSum < 0) 0xFFE57373.toInt() else 0xFF81C784.toInt())
+                } else {
+                    tvPnl.text = ""
+                }
 
                 // Positions list (built programmatically to avoid extra deps)
                 llPositions.removeAllViews()
@@ -230,6 +266,44 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }.apply { isDaemon = true; start() }
+    }
+
+    private fun fmtSigned(d: Double): String = String.format(Locale.US, "%+.2f", d)
+
+    /**
+     * Telegram watcher status row + color (user request 2026-12-27). Runs on
+     * the background thread (statsJson() is a cheap local Python read).
+     * Green = READY with the channel resolved; red = ERROR/CLOSED; grey otherwise.
+     */
+    private fun buildWatcherLine(w: TelegramWatcher): Pair<String, Int> {
+        if (!w.isRunning) return getString(R.string.watcher_stopped) to 0xFFBDBDBD.toInt()
+        val stats = w.statsJson()
+        val resolved = stats.optBoolean("channel_resolved", false)
+        val lastId = w.lastProcessedId()
+        val ts = stats.optLong("last_update_ts", 0L)
+        val age = if (ts > 0) {
+            val s = System.currentTimeMillis() / 1000 - ts
+            if (s < 60) "${s}s" else if (s < 3600) "${s / 60}m" else "${s / 3600}h"
+        } else "-"
+        val text = when (w.authState) {
+            TelegramWatcher.AuthState.NOT_STARTED -> getString(R.string.watcher_connecting)
+            TelegramWatcher.AuthState.AWAITING_PHONE -> getString(R.string.watcher_await_phone)
+            TelegramWatcher.AuthState.AWAITING_CODE -> getString(R.string.watcher_await_code)
+            TelegramWatcher.AuthState.AWAITING_PASSWORD -> getString(R.string.watcher_await_password)
+            TelegramWatcher.AuthState.READY ->
+                if (resolved) getString(R.string.watcher_ready_channel, lastId, age)
+                else getString(R.string.watcher_ready_no_channel)
+            TelegramWatcher.AuthState.ERROR ->
+                getString(R.string.watcher_state_fmt, "error") + (w.lastError?.let { " -- $it" } ?: "")
+            TelegramWatcher.AuthState.CLOSED -> getString(R.string.watcher_state_fmt, "closed")
+        }
+        val color = when {
+            w.authState == TelegramWatcher.AuthState.ERROR ||
+                w.authState == TelegramWatcher.AuthState.CLOSED -> 0xFFE57373.toInt()
+            w.authState == TelegramWatcher.AuthState.READY && resolved -> 0xFF81C784.toInt()
+            else -> 0xFFBDBDBD.toInt()
+        }
+        return text to color
     }
 
     private fun makeRow(vararg cells: String): TextView {

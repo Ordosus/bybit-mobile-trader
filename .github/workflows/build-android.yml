@@ -44,6 +44,13 @@ jobs:
         with:
           gradle-version: 8.7
 
+      # Chaquopy (v22+): building the Telethon requirements needs Python on
+      # the build machine, matching the app's Python version (3.12).
+      - name: Set up Python 3.12 (Chaquopy)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Generate Gradle wrapper from pinned Gradle
         working-directory: android
         run: |

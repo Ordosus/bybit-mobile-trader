@@ -1,6 +1,10 @@
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
+    // Chaquopy: embedded Python runtime -- carries the Telethon Telegram
+    // watcher (src/main/python/tgwatch.py) since v22. TDLib transport removed
+    // (user request 2026-12-27).
+    id 'com.chaquo.python'
 }
 
 // Version is driven by update/manifest.json (components.android_app.version),
@@ -23,10 +27,15 @@ android {
 
     defaultConfig {
         applicationId "com.ordosus.bybittrader"
-        minSdk 26 // Bumped 24 -> 26: tdlib-android requires minSdk >= 26 (target device is Android 10 / API 29)
+        minSdk 26 // Chaquopy requires >= 24; target device is Android 10 / API 29
         targetSdk 34
         versionCode manifestVersion
         versionName "$manifestVersion.0"
+        ndk {
+            // Chaquopy: Python 3.12 is 64-bit only, and the phone (Tecno Spark
+            // 5 Pro) is arm64-v8a. One ABI keeps the APK lean.
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -35,8 +44,8 @@ android {
             // ONCE by CI on the first build, then reused by every run). All CI
             // builds share ONE APK signature, which is REQUIRED for
             // `adb install -r` over an existing install: Android refuses to
-            // reinstall when signatures differ, and uninstalling would
-            // wipe the TDLib session, agent secret and trader state.
+            // reinstall when signatures differ, and uninstalling would wipe
+            // the Telegram session, agent secret and trader state.
             storeFile file("../debug.keystore") // keystore pinned at android/debug.keystore (one level up from this module)
             storePassword "android"
             keyAlias "androiddebugkey"
@@ -63,12 +72,23 @@ android {
     }
 }
 
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        pip {
+            // Telethon = the Telegram MTProto client replacing TDLib (v22).
+            // Its native dependency pycryptodome is prebuilt in Chaquopy's
+            // package repository; the build machine needs Python 3.12 (CI pins
+            // it via setup-python; TgAuto proves this exact stack on Android).
+            install("telethon")
+        }
+    }
+}
+
 dependencies {
     implementation 'androidx.core:core-ktx:1.13.1' // NotificationCompat, ContextCompat
     implementation 'androidx.appcompat:appcompat:1.7.0'
-    // TDLib: prebuilt native Telegram engine + Coroutines/Flow wrapper (approved by user).
-    // ktx pulls kotlinx-coroutines transitively (approved).
-    implementation("io.github.tdlib-android:core:0.1.7")
-    implementation("io.github.tdlib-android:ktx:0.1.7")
+    // TDLib (io.github.tdlib-android) was REMOVED 2026-12-27: the watcher now
+    // runs Telethon on Chaquopy -- see the chaquopy block above.
     // Everything else stays built-in: JSON = org.json.
 }
