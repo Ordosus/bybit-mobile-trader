@@ -118,6 +118,8 @@ No Android SDK is installed on the dev PC; the project is built by
 `.github/workflows/build-android.yml` or on any machine with JDK 17 +
 Android SDK (set `ANDROID_HOME`, then `./gradlew assembleDebug` inside
 `android/` after generating the wrapper with `gradle wrapper`). Since v22
-the build also needs Chaquopy (embedded Python 3.12 + Telethon): CI pins
-Python 3.12 via `setup-python` for the pip step; a local build machine
-needs a matching `python3.12` on PATH.
+the build also uses Chaquopy (embedded Python 3.12): telethon and its
+pure-Python dependencies (pyaes, pyasn1, rsa) are **vendored as source**
+under `app/src/main/python/` (Chaquopy's package repo has no pyaes), so
+the build needs no pip index — CI still pins Python 3.12 via
+`setup-python` because Chaquopy itself needs a matching interpreter.

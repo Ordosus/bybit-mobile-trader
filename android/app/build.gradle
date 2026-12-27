@@ -77,13 +77,11 @@ android {
 chaquopy {
     defaultConfig {
         version = "3.12"
-        pip {
-            // Telethon = the Telegram MTProto client replacing TDLib (v22).
-            // Its native dependency pycryptodome is prebuilt in Chaquopy's
-            // package repository; the build machine needs Python 3.12 (CI pins
-            // it via setup-python; TgAuto proves this exact stack on Android).
-            install("telethon")
-        }
+        // NO pip block: Chaquopy's package repo has no pyaes distribution
+        // (v22 build 2 died on "pyaes: no matching distribution available").
+        // Instead telethon + its pure-Python dependency tree (pyaes, pyasn1,
+        // rsa) are VENDORED as source under src/main/python/ -- Chaquopy
+        // bundles them like tgwatch.py. Deterministic, no index, no NDK.
     }
 }
 
