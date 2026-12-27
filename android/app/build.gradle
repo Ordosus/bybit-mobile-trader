@@ -34,7 +34,9 @@ android {
         ndk {
             // Chaquopy: Python 3.12 is 64-bit only, and the phone (Tecno Spark
             // 5 Pro) is arm64-v8a. One ABI keeps the APK lean.
-            abiFilters += listOf("arm64-v8a")
+            // Groovy DSL: list literal, NOT listOf() (that is Kotlin-only --
+            // v22's first build died on exactly that).
+            abiFilters += ["arm64-v8a"]
         }
     }
 
