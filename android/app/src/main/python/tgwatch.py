@@ -194,8 +194,10 @@ async def _newest_id(entity):
 
 
 async def _scan_once():
-    global _entity  # assigning below makes it local without this (UnboundLocalError
-    # on the read -- proven on-device, v22 build 5)
+    # _entity AND _last_seen are assigned below: without the global
+    # declarations Python treats them as function-locals and the reads
+    # crash (UnboundLocalError -- proven on-device, builds 5 and 6).
+    global _entity, _last_seen
     if _entity is None:
         # Channel not resolved yet (first attempt failed or never ran):
         # retry resolution every cycle so transient failures self-heal.
@@ -373,7 +375,7 @@ def probe():
 
 
 async def _rebaseline():
-    global _entity
+    global _entity, _last_seen
     try:
         entity = await _resolve_channel()
         _entity = entity
