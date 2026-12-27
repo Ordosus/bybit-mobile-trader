@@ -228,14 +228,14 @@ async def _main(files_dir, last_id, bridge):
         try:
             if not _client.is_connected():
                 await _client.connect()
-            if _client.is_authorized():
+            if await _client.is_user_authorized():
                 break
             await _client.start(
                 phone=_phone_provider,
                 password=_password_provider,
                 code_callback=_code_provider,
             )
-            if _client.is_authorized():
+            if await _client.is_user_authorized():
                 break
             raise RuntimeError("start() returned without authorization")
         except Exception as e:
