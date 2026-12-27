@@ -36,6 +36,14 @@ class BybitClient(private val ctx: Context) {
 
     @Volatile private var creds: Creds? = null
 
+    /** Clock-offset correction in milliseconds: (Bybit server time) minus
+     *  (local device time). Every HTTPS response carries an RFC1123 `Date`
+     *  header, so each request re-syncs this offset and signing timestamps
+     *  are shifted by it. Without this the phone's clock drift made signed
+     *  calls fail retCode 10002 (timestamp outside the 5 s recv window) and
+     *  NTP/automatic-time on HiOS did not fully cure the drift. */
+    @Volatile private var clockOffsetMs: Long = 0L
+
     fun loadCredentials(): Boolean {
         val f = java.io.File(ctx.filesDir, "bybit_credentials.json")
         if (!f.exists()) { creds = null; return false }
@@ -63,28 +71,41 @@ class BybitClient(private val ctx: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    /** Performs a signed request. query may be null (GET) or "?a=b&...".
-     *  Signature (sign type 2, verified against api.bybit.com 2026-12-23):
-     *  HMAC-SHA256(secret, timestamp + api_key + recv_window + query + body)
-     *  where query has NO leading "?" and body is the exact JSON string sent.
-     *  recv_window must also travel in the X-BAPI-RECV-WINDOW header. The old
-     *  formula (apiKey + "&" + query-with-"?" + body, no recv_window/SIGN-TYPE)
-     *  is rejected by Bybit with retCode 10004 on every signed call. */
-    private fun request(method: String, path: String, query: String?, body: JSONObject?): JSONObject {
-        val c = requireCreds()
-        val ts = System.currentTimeMillis().toString()
-        val q = query ?: ""
-        val b = body?.toString() ?: ""
-        val signature = sign(ts, c.apiKey + RECV_WINDOW + q.removePrefix("?") + b)
+    /** Parses an RFC1123 `Date` header into epoch millis (GMT), or -1 when
+     *  the header is missing or unparseable (proxies sometimes strip it). */
+    private fun parseServerTime(dateHeader: String?): Long {
+        if (dateHeader == null) return -1L
+        return try {
+            val sdf = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
+            sdf.timeZone = java.util.TimeZone.getTimeZone("GMT")
+            val d = sdf.parse(dateHeader) ?: return -1L
+            d.time
+        } catch (e: Exception) { -1L }
+    }
 
+    /** Folds one server-time sample into the running offset. First sample is
+     *  taken as-is; afterwards an EMA (0.5) smooths the `Date` header's
+     *  1-second resolution and network latency jitter, while a big jump
+     *  (real clock drift) is adopted immediately. */
+    private fun updateClock(serverMs: Long) {
+        if (serverMs < 0) return
+        val raw = serverMs - System.currentTimeMillis()
+        clockOffsetMs = if (clockOffsetMs == 0L) raw
+                        else if (Math.abs(raw - clockOffsetMs) > 1500) raw
+                        else (clockOffsetMs + raw) / 2
+    }
+
+    /** One HTTP exchange. Returns (statusCode, body text, server Date header
+     *  millis or -1). The Date header is folded into clockOffsetMs BEFORE
+     *  disconnect so the NEXT request signs with a corrected timestamp. */
+    private fun exchange(method: String, url: String, ts: String, apiKey: String, signature: String, b: String, path: String): Triple<Int, String, Long> {
         val conn = try {
-            val url = URL(BASE + path + q)
-            (url.openConnection() as HttpURLConnection).apply {
+            (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 10_000
                 readTimeout = 20_000
                 setRequestProperty("X-BAPI-TIMESTAMP", ts)
-                setRequestProperty("X-BAPI-API-KEY", c.apiKey)
+                setRequestProperty("X-BAPI-API-KEY", apiKey)
                 setRequestProperty("X-BAPI-SIGN", signature)
                 setRequestProperty("X-BAPI-SIGN-TYPE", "2")
                 setRequestProperty("X-BAPI-RECV-WINDOW", RECV_WINDOW)
@@ -99,6 +120,9 @@ class BybitClient(private val ctx: Context) {
             catch (e: Exception) { throw BybitException("$method $path: body write failed: ${e.message}") }
         }
 
+        val serverMs = parseServerTime(conn.getHeaderField("Date"))
+        updateClock(serverMs)
+
         val code: Int
         val text: String
         try {
@@ -110,20 +134,50 @@ class BybitClient(private val ctx: Context) {
         } finally {
             conn.disconnect()
         }
+        return Triple(code, text, serverMs)
+    }
 
-        if (text.isEmpty()) {
-            throw BybitException("$method $path: HTTP $code with EMPTY body " +
-                "(nothing to parse — check phone connectivity, clock or WAF)")
+    /** Performs a signed request. query may be null (GET) or "?a=b&...".
+     *  Signature (sign type 2, verified against api.bybit.com 2026-12-23):
+     *  HMAC-SHA256(secret, timestamp + api_key + recv_window + query + body)
+     *  where query has NO leading "?" and body is the exact JSON string sent.
+     *  recv_window must also travel in the X-BAPI-RECV-WINDOW header. The old
+     *  formula (apiKey + "&" + query-with-"?" + body, no recv_window/SIGN-TYPE)
+     *  is rejected by Bybit with retCode 10004 on every signed call.
+     *
+     *  CLOCK-CORRECTION RETRY: if the first attempt comes back retCode 10002
+     *  (timestamp outside recv window -- the device clock drifted past the
+     *  correction window), the Date header of that very response has already
+     *  refreshed clockOffsetMs, and the request is retried ONCE with the
+     *  corrected timestamp. Retrying other errors would just repeat them. */
+    private fun request(method: String, path: String, query: String?, body: JSONObject?): JSONObject {
+        val c = requireCreds()
+        val q = query ?: ""
+        val b = body?.toString() ?: ""
+        var lastMsg = ""
+        for (attempt in 1..2) {
+            val ts = (System.currentTimeMillis() + clockOffsetMs).toString()
+            val signature = sign(ts, c.apiKey + RECV_WINDOW + q.removePrefix("?") + b)
+            val (code, text, _) = exchange(method, BASE + path + q, ts, c.apiKey, signature, b, path)
+
+            if (text.isEmpty()) {
+                throw BybitException("$method $path: HTTP $code with EMPTY body " +
+                    "(nothing to parse -- check phone connectivity, clock or WAF)")
+            }
+            val json = try { JSONObject(text) } catch (e: Exception) {
+                throw BybitException("$method $path: HTTP $code non-JSON response: ${text.take(200)}")
+            }
+            val retCode = json.optInt("retCode", -1)
+            if (code in 200..299 && retCode == 0) {
+                val result = json.optJSONObject("result") ?: throw BybitException("HTTP $code: response has no result object")
+                return result
+            }
+            lastMsg = "HTTP $code retCode $retCode: ${json.optString("retMsg")}"
+            // 10002 = timestamp rejected; offset was just re-synced from this
+            // response's Date header, so one corrected retry is worth it.
+            if (retCode != 10002 || attempt == 2) throw BybitException(lastMsg)
         }
-        val json = try { JSONObject(text) } catch (e: Exception) {
-            throw BybitException("$method $path: HTTP $code non-JSON response: ${text.take(200)}")
-        }
-        val retCode = json.optInt("retCode", -1)
-        if (code !in 200..299 || retCode != 0) {
-            throw BybitException("HTTP $code retCode $retCode: ${json.optString("retMsg")}")
-        }
-        val result = json.optJSONObject("result") ?: throw BybitException("HTTP $code: response has no result object")
-        return result
+        throw BybitException(lastMsg)
     }
 
     class BybitException(message: String) : Exception(message)
