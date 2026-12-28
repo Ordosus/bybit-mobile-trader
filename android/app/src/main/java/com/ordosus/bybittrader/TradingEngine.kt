@@ -540,6 +540,13 @@ class TradingEngine(private val ctx: Context) {
      *  fee-adjusted break-even from the PC. When the tracked record exists,
      *  its sig.stop is updated too, so a later ladder resync does not revert
      *  the manual stop back to the original signal value. */
+    /** Fee-adjusted break-even stop price (standing rule 2026-12-23):
+     *  LONG avg*(1+FEE_BUFFER), SHORT avg*(1-FEE_BUFFER), so a stop-out
+     *  nets >= 0 after commissions. Resync/adopt/DCA paths must use this
+     *  (not raw avg_px) whenever be_done is set. */
+    private fun feeAdjustedBe(avg: Double, side: String): Double =
+        if (side == "LONG") avg * (1.0 + FEE_BUFFER) else avg * (1.0 - FEE_BUFFER)
+
     fun setStopRequest(req: JSONObject): JSONObject {
         val sym = req.optString("symbol", "")
         if (sym.isEmpty()) return lanError("symbol required")
@@ -641,7 +648,7 @@ class TradingEngine(private val ctx: Context) {
             positions.put(sym, p)
             var rc = -1
             if (j.optBoolean("resync") && targets.isNotEmpty()) {
-                val slPx = if (p.optBoolean("be_done") && avg > 0.0) avg else null
+                val slPx = if (p.optBoolean("be_done") && avg > 0.0) feeAdjustedBe(avg, side) else null
                 val (tpIds, r) = syncOrders(sym, qty, side, targets, stopPx, slPx)
                 p.put("tp_ids", arrOf(tpIds))
                 p.put("sl_id", if (r == 0) "trading-stop" else JSONObject.NULL)
@@ -1137,7 +1144,7 @@ class TradingEngine(private val ctx: Context) {
                     (side == "LONG" && cur >= it) || (side == "SHORT" && cur <= it)
                 }
                 val slPx = if (p.optBoolean("be_done") && !p.isNull("avg_px"))
-                    p.optDouble("avg_px", 0.0) else null
+                    feeAdjustedBe(p.optDouble("avg_px", 0.0), side) else null
                 val (tpIds, rc) = syncOrders(sym, pos, side, targets, sigStop(p), slPx)
                 p.put("qty", pos)
                 p.put("tp_ids", arrOf(tpIds))
@@ -1203,7 +1210,7 @@ class TradingEngine(private val ctx: Context) {
                                     (side == "LONG" && cur >= it) || (side == "SHORT" && cur <= it)
                                 }
                                 val slPx = if (p.optBoolean("be_done") && !p.isNull("avg_px"))
-                                    p.optDouble("avg_px", 0.0) else null
+                                    feeAdjustedBe(p.optDouble("avg_px", 0.0), side) else null
                                 val (tpIds, rc) = syncOrders(sym, newPos, side, targets, sigStop(p), slPx)
                                 p.put("qty", newPos)
                                 p.put("tp_ids", arrOf(tpIds))
