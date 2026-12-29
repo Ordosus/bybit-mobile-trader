@@ -194,7 +194,14 @@ async def _resolve_channel():
         # the chat server-side.
         inv = await _client(CheckChatInviteRequest(_invite_hash(link)))
         if isinstance(inv, types.ChatInviteAlready):
-            return await _client.get_entity(inv.chan)
+            # Telethon 1.46 names the carried chat `chat` (the `chan` spelling
+            # raises AttributeError -- verified live 2026-12-29). This fallback
+            # never exercised before (get_entity covers member chats), so the
+            # wrong attribute name stayed latent until the alert channel hit it.
+            chat = getattr(inv, "chat", None) or getattr(inv, "chan", None)
+            if chat is None:
+                raise RuntimeError("ChatInviteAlready carries no chat object") from e_primary
+            return await _client.get_entity(chat)
         raise RuntimeError(
             "invite resolved to %s, not ChatInviteAlready" % type(inv).__name__
         ) from e_primary
@@ -214,8 +221,14 @@ async def _resolve_alert_channel():
         raise RuntimeError("no alert-channel invite link saved")
     inv = await _client(CheckChatInviteRequest(_invite_hash(link)))
     if isinstance(inv, types.ChatInviteAlready):
-        _alert_entity = await _client.get_entity(inv.chan)
-        _alert_chat_id = int(inv.chan.id)
+        # Telethon names the carried chat `chat` (verified live on 1.46.0:
+        # attribute `chan` does NOT exist -- it raised AttributeError on the
+        # phone). Accept `chat` first, `chan` as a legacy fallback.
+        chat = getattr(inv, "chat", None) or getattr(inv, "chan", None)
+        if chat is None:
+            raise RuntimeError("ChatInviteAlready carries no chat object")
+        _alert_entity = await _client.get_entity(chat)
+        _alert_chat_id = int(chat.id)
         return _alert_entity
     raise RuntimeError(
         "alert invite resolved to %s, not ChatInviteAlready" % type(inv).__name__
