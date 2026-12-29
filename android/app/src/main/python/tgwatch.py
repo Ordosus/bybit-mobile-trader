@@ -27,8 +27,7 @@
 #       monitor alert to the DEDICATED alert channel (v26)
 #   materialize_alert() -> JSON string {ok, alert_chat_id?, error?} -- resolve
 #       the alert channel from the saved invite link right now
-#   set_alert_invite()  -- drop the cached alert-channel resolution (Kotlin
-#       writes alert_channel_invite.txt first)
+#   set_alert_invite()  -- drop the cached alert-channel resolution
 
 import asyncio
 import json
@@ -126,96 +125,86 @@ def _invite_hash(link):
     # https://t.me/+HASH  |  t.me/+HASH  |  t.me/HASH  |  bare hash
     link = (link or "").strip()
     if "/+" in link:
-        return link.split("/+", 1)[1].split("?")[0].split("/")[0]
-    if "t.me/+" in link:
-        return link.split("t.me/+", 1)[1].split("?")[0].split("/")[0]
+        return link.split("/+")[-1].split("?")[0]
     if "t.me/" in link:
-        return link.split("t.me/", 1)[1].split("?")[0].split("/")[0]
-    return link  # already a bare hash
+        return link.split("t.me/")[-1].lstrip("+").split("?")[0]
+    return link.lstrip("+")
 
 
-def _await_input(item):
-    """Block (on the loop) until Kotlin submits the queued value; -1 = stop."""
+async def _await_input(q):
+    # Poll a thread-safe queue from the event loop; Java threads feed it.
+    # Wakes promptly on stop().
     while True:
         try:
-            return item.get(timeout=0.2)
+            return q.get_nowait()
         except queue.Empty:
             if _stop.is_set():
-                return -1
+                raise RuntimeError("watcher stopped")
+            await asyncio.sleep(0.2)
 
 
 async def _sleep_checked(seconds):
-    """Sleep in 0.2 s slices so stop() can unwind the loop promptly."""
-    for _ in range(int(seconds / 0.2) + 1):
+    # sleep that wakes early on stop()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         if _stop.is_set():
             return
         await asyncio.sleep(0.2)
 
 
-async def _auth_flow(client):
-    """Drive the interactive login. Returns True when the session is
-    authorized (or already was). Each wait is cancellable via stop()."""
-    if await client.is_user_authorized():
-        return True
+# --- Telethon login callbacks (all may be coroutines; Telethon awaits them) --
+
+async def _phone_provider():
+    # Always show the phone field first (user request 2026-12-27: the number
+    # must be entered manually). The auth screen pre-fills the saved number,
+    # so this is usually a single confirm-submit. Auto-submitting the saved
+    # number instead would hide the phone field AND ask Telegram for a code
+    # on every app start (FloodWait risk).
     _set("AWAITING_PHONE")
-    phone = _await_input(_q_phone)
-    if phone == -1:
-        raise RuntimeError("watcher stopped during auth")
-    await client.start(phone_number=phone)
-    if client.is_connected() and await client.is_user_authorized():
-        return True
-    # Telegram chose a harder path (code / 2FA); state updates arrive via
-    # the SentCodeChange / PasswordChange events above.
+    return await _await_input(_q_phone)
+
+
+async def _code_provider():
     _set("AWAITING_CODE")
-    code = _await_input(_q_code)
-    if code == -1:
-        raise RuntimeError("watcher stopped during auth")
-    await client.start(phone_number=phone, code_callback=lambda: code)
-    if await client.is_user_authorized():
-        return True
+    return await _await_input(_q_code)
+
+
+async def _password_provider():
     _set("AWAITING_PASSWORD")
-    password = _await_input(_q_pw)
-    if password == -1:
-        raise RuntimeError("watcher stopped during auth")
-    await client.start(phone_number=phone, code_callback=lambda: code, password=password)
-    return await client.is_user_authorized()
+    return await _await_input(_q_pw)
 
 
 async def _resolve_channel():
-    """Resolve the watched signals channel. Fast path: get_entity by id
-    (works whenever the account is a member). Fallback: import the invite
-    link -- for a channel the session has never seen, the server API can
-    still resolve the invite, which is the whole point of the Telethon
-    switch (v22)."""
-    global _entity, _last_seen
     from telethon.tl.functions.messages import CheckChatInviteRequest
     from telethon.tl import types
 
+    # Primary: server-side fetch by id. Works for a channel the account is a
+    # member of even when this session has never cached it -- the exact gap
+    # that made TDLib fail forever on a fresh install.
     try:
-        _entity = await _client.get_entity(CHANNEL_ID)
-        return _entity
-    except Exception as e:
-        print("get_entity(%d) failed: %s -- trying invite import" % (CHANNEL_ID, e))
-
-    link = _saved_invite()
-    if not link:
+        return await _client.get_entity(CHANNEL_ID)
+    except Exception as e_primary:
+        link = _saved_invite()
+        if not link:
+            raise RuntimeError(
+                "get_entity(%d) failed: %s (no invite link saved)" % (CHANNEL_ID, e_primary)
+            ) from e_primary
+        # Fallback: import the saved invite link. The account is already a
+        # member (CheckChatInvite -> ChatInviteAlready), which materializes
+        # the chat server-side.
+        inv = await _client(CheckChatInviteRequest(_invite_hash(link)))
+        if isinstance(inv, types.ChatInviteAlready):
+            return await _client.get_entity(inv.chan)
         raise RuntimeError(
-            "channel %d not resolvable (%s) and no channel_invite.txt saved"
-            % (CHANNEL_ID, type(e).__name__)
-        )
-    inv = await _client(CheckChatInviteRequest(_invite_hash(link)))
-    if isinstance(inv, types.ChatInviteAlready):
-        _entity = await _client.get_entity(inv.chan)
-        return _entity
-    raise RuntimeError(
-        "invite resolved to %s, not ChatInviteAlready" % type(inv).__name__
-    )
+            "invite resolved to %s, not ChatInviteAlready" % type(inv).__name__
+        ) from e_primary
 
 
 async def _resolve_alert_channel():
-    """Resolve the DEDICATED alert channel (v26) from the saved invite link
-    and cache the entity + chat id. The account created the channel, so the
-    invite resolves as ChatInviteAlready."""
+    # v26: the DEDICATED alert channel (user-created private channel for
+    # monitor alerts). Resolved from alert_channel_invite.txt with the same
+    # invite-import logic; the account created it, so the invite resolves
+    # as ChatInviteAlready.
     global _alert_entity, _alert_chat_id
     from telethon.tl.functions.messages import CheckChatInviteRequest
     from telethon.tl import types
@@ -234,93 +223,129 @@ async def _resolve_alert_channel():
 
 
 async def _newest_id(entity):
-    """Id of the newest message in the channel, or 0 when the channel is
-    empty / has no readable history. Telethon: messages[0] is newest."""
+    newest = 0
     async for msg in _client.iter_messages(entity, limit=1):
-        return msg.id
-    return 0
+        if msg.id > newest:
+            newest = msg.id
+    return newest
 
 
-async def _sent_code_update(client, update):
-    # Telethon reports the sent login code through SentCodeUpdate /
-    # SentCodeChange; surface both so the UI shows the right step.
-    _set("AWAITING_CODE")
+async def _scan_once():
+    # _entity AND _last_seen are assigned below: without the global
+    # declarations Python treats them as function-locals and the reads
+    # crash (UnboundLocalError -- proven on-device, builds 5 and 6).
+    global _entity, _last_seen
+    if _entity is None:
+        # Channel not resolved yet (first attempt failed or never ran):
+        # retry resolution every cycle so transient failures self-heal.
+        _entity = await _resolve_channel()
+        _state["channel_resolved"] = True
+    fresh = []
+    async for msg in _client.iter_messages(_entity, limit=30):
+        if msg.id > _last_seen:
+            fresh.append(msg)
+    if not fresh:
+        _state["last_scan_ts"] = int(time.time())
+        return
+    fresh.sort(key=lambda m: m.id)
+    for msg in fresh:
+        _bridge.onMessage(msg.text or "", int(msg.id), msg.date.isoformat())
+        _state["msgs_reported"] += 1
+    _last_seen = fresh[-1].id
+    _state["last_scan_ts"] = int(time.time())
 
 
 async def _main(files_dir, last_id, bridge):
-    global _files_dir, _bridge, _loop, _client, _entity, _last_seen
-    _files_dir = files_dir
+    global _client, _entity, _last_seen, _bridge
+    from telethon import TelegramClient
+
     _bridge = bridge
     _last_seen = int(last_id or 0)
-    _stop.clear()
+    # Session file lives in the app's private files dir and survives restarts
+    # and `adb install -r` (same as the old TDLib session did).
+    _client = TelegramClient(os.path.join(files_dir, "tg_session"), API_ID, API_HASH)
 
-    from telethon import TelegramClient, events, types
+    # ---- auth loop: connect, then drive the interactive login through the
+    # UI-fed queues. Exits on READY (authorized) or stop.
+    while not _stop.is_set():
+        try:
+            if not _client.is_connected():
+                await _client.connect()
+            if await _client.is_user_authorized():
+                break
+            await _client.start(
+                phone=_phone_provider,
+                password=_password_provider,
+                code_callback=_code_provider,
+            )
+            if await _client.is_user_authorized():
+                break
+            raise RuntimeError("start() returned without authorization")
+        except Exception as e:
+            _set("ERROR", _fmt_exc(e))
+            wait = getattr(e, "seconds", None)  # FloodWaitError carries .seconds
+            await _sleep_checked(min(300, int(wait) + 5) if wait else 5)
+            continue
 
-    _client = TelegramClient(
-        os.path.join(_files_dir, "tgwatch.session"),
-        API_ID,
-        API_HASH,
-    )
-    _client.add_event_handler(_sent_code_update, events.SentCodeChange)
+    if _stop.is_set():
+        await _client.disconnect()
+        _set("CLOSED")
+        return
 
-    _loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(_loop)
+    _set("READY")
 
+    # ---- channel materialization + baseline (never trade on history,
+    # same semantics as the PC watcher's --init and the old Kotlin baseline)
     try:
-        await _client.start()  # connects; runs the interactive flow if needed
-        if not await _client.is_user_authorized():
-            # Auth needed: the phone/code/password queues are fed by the
-            # auth screen. Surface the expected state and wait.
-            saved_phone = _saved_phone()
-            if saved_phone:
-                _q_phone.put(saved_phone)  # auto-submit (same as the UI)
-            _set("AWAITING_PHONE" if not saved_phone else "AWAITING_CODE")
-            await _auth_flow(_client)
-        _set("READY")
-
-        entity = await _resolve_channel()
+        _entity = await _resolve_channel()
         _state["channel_resolved"] = True
         if _last_seen == 0:
-            newest = await _newest_id(entity)
+            newest = await _newest_id(_entity)
             if newest:
                 _last_seen = newest
                 _bridge.onBaseline(newest)
-
-        while not _stop.is_set():
-            await _sleep_checked(SCAN_INTERVAL)
-            if _stop.is_set():
-                break
-            try:
-                async for msg in _client.iter_messages(entity, limit=50):
-                    if msg.id <= _last_seen:
-                        break  # ids descend; we have seen this and everything after
-                    _last_seen = msg.id
-                    _state["msgs_reported"] += 1
-                    date_iso = msg.date.isoformat() if msg.date else ""
-                    _bridge.onMessage(msg.text or "", msg.id, date_iso)
-                _state["last_scan_ts"] = int(time.time())
-            except Exception as e:
-                _set_error(_fmt_exc(e))
-                # keep the loop alive; the next scan retries
-
-        await _client.disconnect()
-        _set("CLOSED")
     except Exception as e:
+        # Auth is fine; the channel is not. Surface it -- the scan loop
+        # re-resolves every cycle while _entity stays None.
         _set_error(_fmt_exc(e))
-        _set("CLOSED")
 
+    # ---- scan loop (mirrors scan_signals.py: iter_messages + id filter)
+    while not _stop.is_set():
+        try:
+            await _scan_once()
+        except Exception as e:
+            _set_error(_fmt_exc(e))
+            _state["last_scan_ts"] = int(time.time())
+        await _sleep_checked(SCAN_INTERVAL)
+
+    await _client.disconnect()
+    _set("CLOSED")
+
+
+# ------------------------------------------------------------- Java-facing
 
 def start(files_dir, last_id, bridge):
-    """Idempotent: returns immediately when the watcher thread is alive."""
-    global _thread
+    global _thread, _loop, _bridge, _files_dir
+    _files_dir = files_dir
+    _bridge = bridge
     if _thread is not None and _thread.is_alive():
-        return
+        return  # already running (service restart inside the same process)
     _stop.clear()
-    _thread = threading.Thread(
-        target=lambda: _loop.run_until_complete(_main(files_dir, last_id, bridge)),
-        name="tgwatch",
-        daemon=True,
-    )
+    _loop = asyncio.new_event_loop()
+
+    def run():
+        asyncio.set_event_loop(_loop)
+        try:
+            _loop.run_until_complete(_main(files_dir, last_id, bridge))
+        except Exception as e:
+            _set("ERROR", _fmt_exc(e))
+        finally:
+            try:
+                _loop.close()
+            except Exception:
+                pass
+
+    _thread = threading.Thread(target=run, name="tgwatch", daemon=True)
     _thread.start()
 
 
@@ -333,88 +358,55 @@ def status_json():
     return json.dumps(st)
 
 
+def submit_phone(value):
+    _q_phone.put((value or "").strip())
+
+
+def submit_code(value):
+    _q_code.put((value or "").strip())
+
+
+def submit_password(value):
+    _q_pw.put(value or "")
+
+
 def _run_on_loop(coro_factory, timeout=PROBE_TIMEOUT):
-    """Run a fresh coroutine on the watcher's asyncio loop from a Java
-    thread. The loop only exists while the watcher is running; callers
-    handle the RuntimeError (watcher not started)."""
+    # Run a coroutine on the watcher's loop from a Java thread.
     if _loop is None or _thread is None or not _thread.is_alive():
         raise RuntimeError("watcher not started")
     fut = asyncio.run_coroutine_threadsafe(coro_factory(), _loop)
     return fut.result(timeout=timeout)
 
 
-async def _submit_phone(value):
-    _q_phone.put(value)
-    return json.dumps({"ok": True})
-
-
-async def _submit_code(value):
-    _q_code.put(value)
-    return json.dumps({"ok": True})
-
-
-async def _submit_password(value):
-    _q_pw.put(value)
-    return json.dumps({"ok": True})
-
-
-def submit_phone(value):
-    try:
-        return _run_on_loop(lambda: _submit_phone(value or ""))
-    except Exception as e:
-        return json.dumps({"ok": False, "error": _fmt_exc(e)})
-
-
-def submit_code(value):
-    try:
-        return _run_on_loop(lambda: _submit_code(value or ""))
-    except Exception as e:
-        return json.dumps({"ok": False, "error": _fmt_exc(e)})
-
-
-def submit_password(value):
-    try:
-        return _run_on_loop(lambda: _submit_password(value or ""))
-    except Exception as e:
-        return json.dumps({"ok": False, "error": _fmt_exc(e)})
-
-
-async def _status():
-    out = dict(_state)
-    out["py_thread_alive"] = _thread is not None and _thread.is_alive()
-    out["loop_alive"] = _loop is not None
-    return json.dumps(out)
-
-
 async def _probe():
-    """Live end-to-end test (probe channel): connect if needed, resolve the
-    channel through the server, fetch the newest id. Reports timings so the
-    PC can see exactly where a failure happens."""
-    out = {"ok": False, "timings": {}}
+    out = {
+        "ok": False,
+        "auth_state": _state["state"],
+        "channel_id": CHANNEL_ID,
+        "last_id": _last_seen,
+        "updates_received": _state["msgs_reported"],
+        "last_update_ts": _state["last_scan_ts"],
+        "last_update_type": "channel_scan",
+        "invite_configured": _saved_invite() is not None,
+        "alert_configured": _saved_alert_invite() is not None,
+        "alert_chat_id": _alert_chat_id,
+    }
     try:
         if _client is None:
             raise RuntimeError("watcher initializing")
-        t0 = time.monotonic()
-        connected = await _client.is_connected()
-        out["timings"]["is_connected"] = round(time.monotonic() - t0, 2)
-        if not connected:
-            t1 = time.monotonic()
+        if not _client.is_connected():
             await _client.connect()
-            out["timings"]["connect"] = round(time.monotonic() - t1, 2)
-        t2 = time.monotonic()
-        entity = await _resolve_channel()
-        out["timings"]["resolve"] = round(time.monotonic() - t2, 2)
-        t3 = time.monotonic()
-        newest = await _newest_id(entity)
-        out["timings"]["newest_id_fetch"] = round(time.monotonic() - t3, 2)
+        entity = _entity if _entity is not None else await _resolve_channel()
+        ids = []
+        async for msg in _client.iter_messages(entity, limit=5):
+            ids.append(int(msg.id))
         out["ok"] = True
-        out["state"] = _state["state"]
-        out["channel_resolved"] = _state["channel_resolved"]
-        out["newest_id"] = newest
-        out["last_id"] = _last_seen
-        out["alert_configured"] = _saved_alert_invite() is not None
-        out["alert_chat_id"] = _alert_chat_id
+        out["history_msg_count"] = len(ids)
+        if ids:
+            out["newest_id"] = max(ids)
+        _state["channel_resolved"] = True
     except Exception as e:
+        out["ok"] = False
         out["error"] = _fmt_exc(e)
     return json.dumps(out)
 
