@@ -100,6 +100,22 @@ class TelegramWatcher(private val ctx: Context) {
             File(context.filesDir, INVITE_FILE).writeText(link)
         }
 
+        /** File that stores the ALERT-channel invite link (v26 monitor):
+         *  the dedicated private channel the watchdog posts alerts to.
+         *  Set via LAN `set_alert_channel` -- never committed to the repo. */
+        const val ALERT_FILE = "alert_channel_invite.txt"
+
+        /** Saved alert-channel invite link, or null if unset. */
+        fun savedAlertInvite(context: Context): String? {
+            val f = File(context.filesDir, ALERT_FILE)
+            return if (f.exists()) f.readText().trim().ifEmpty { null } else null
+        }
+
+        /** Persist the alert-channel invite link (LAN set_alert_channel). */
+        fun saveAlertInvite(context: Context, link: String) {
+            File(context.filesDir, ALERT_FILE).writeText(link)
+        }
+
         /** Saved Telegram phone number (submitted at auth), or null if unset. */
         fun savedPhone(context: Context): String? {
             val f = File(context.filesDir, PHONE_FILE)
@@ -236,6 +252,9 @@ class TelegramWatcher(private val ctx: Context) {
         o.put("last_update_type", "channel_scan")
         o.put("channel_resolved", st.optBoolean("channel_resolved", false))
         o.put("backend", "telethon-chaquopy")
+        // v26 monitor: alert-channel configuration (from tgwatch status).
+        o.put("alert_configured", st.optBoolean("alert_configured", false))
+        o.put("alert_chat_id", st.optLong("alert_chat_id", 0L))
         return o
     }
 
@@ -262,6 +281,40 @@ class TelegramWatcher(private val ctx: Context) {
             JSONObject(Python.getInstance().getModule("tgwatch").callAttr("probe").toString())
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("error", "probe failed: ${e.message}")
+        }
+    }
+
+    /**
+     * v26 monitor: post an alert message to the DEDICATED alert channel
+     * (watchdog interventions: engine crash/hang, watcher stall/error).
+     * Best effort -- returns false when the Python watcher is not up; the
+     * in-app notification raised by NotificationService.raiseAlert is the
+     * guaranteed channel.
+     */
+    fun sendAlert(text: String): Boolean {
+        if (!pyStarted || !running.get()) return false
+        return try {
+            val res = JSONObject(Python.getInstance().getModule("tgwatch").callAttr("send_alert", text).toString())
+            res.optBoolean("ok", false)
+        } catch (e: Exception) {
+            Log.w(TAG, "send_alert failed: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * v26 monitor: materialize the alert channel from the saved invite link
+     * right now (LAN `set_alert_channel`). Returns
+     * {ok, alert_chat_id?, error?}.
+     */
+    fun materializeAlert(): JSONObject {
+        if (!pyStarted || !running.get()) {
+            return JSONObject().put("ok", false).put("error", "watcher not started")
+        }
+        return try {
+            JSONObject(Python.getInstance().getModule("tgwatch").callAttr("materialize_alert").toString())
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", "materialize failed: ${e.message}")
         }
     }
 

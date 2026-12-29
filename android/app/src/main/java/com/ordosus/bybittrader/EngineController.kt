@@ -12,12 +12,18 @@ import org.json.JSONObject
  * All engine state lives in SharedPreferences prefs "engine" with the
  * original keys ("running", "heartbeat_ms") so NotificationService and
  * MainActivity keep working unchanged.
+ *
+ * v26 monitor: crash/stop timestamps are recorded so NotificationService's
+ * watchdog can tell an unexpected engine death (auto-restart + alert) from
+ * a user-initiated stop (never auto-restarted).
  */
 object EngineController {
 
     private const val PREFS = "engine"
     private const val KEY_RUNNING = "running"
     private const val KEY_HEARTBEAT = "heartbeat_ms"
+    private const val KEY_LAST_CRASH = "engine_last_crash_ms"
+    private const val KEY_LAST_STOP = "engine_last_stop_ms"
 
     @Volatile private var engine: TradingEngine? = null
     @Volatile private var thread: Thread? = null
@@ -27,6 +33,13 @@ object EngineController {
     fun isRunning(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_RUNNING, false)
 
     fun lastHeartbeat(ctx: Context): Long = prefs(ctx).getLong(KEY_HEARTBEAT, 0L)
+
+    /** v26 watchdog input: when the engine loop died from an exception
+     *  (NOT a clean user stop). */
+    fun lastCrashMs(ctx: Context): Long = prefs(ctx).getLong(KEY_LAST_CRASH, 0L)
+
+    /** v26 watchdog input: when stop() was last called (user/LAN stop). */
+    fun lastStopMs(ctx: Context): Long = prefs(ctx).getLong(KEY_LAST_STOP, 0L)
 
     /** Called by TradingEngine.runLoop on every tick (and on exit) so the
      *  dashboard / LAN agent can judge staleness. */
@@ -47,6 +60,9 @@ object EngineController {
         val t = Thread({
             try { eng.runLoop() } catch (e: Exception) {
                 android.util.Log.e("EngineController", "engine loop died: ${e.message}", e)
+                // v26 monitor input: record the crash so the watchdog can
+                // auto-restart unexpected deaths (user stops leave no marker).
+                prefs(ctx).edit().putLong(KEY_LAST_CRASH, System.currentTimeMillis()).commit()
             }
             prefs(ctx).edit().putBoolean(KEY_RUNNING, false).commit()
         }, "bybit-trader")
@@ -59,6 +75,7 @@ object EngineController {
      *  saves state and clears the running flag. */
     fun stop(ctx: Context) {
         prefs(ctx).edit().putBoolean(KEY_RUNNING, false).commit()
+        prefs(ctx).edit().putLong(KEY_LAST_STOP, System.currentTimeMillis()).commit()
         val t = thread
         if (t != null && t.isAlive) t.interrupt()
     }
@@ -73,6 +90,8 @@ object EngineController {
         o.put("heartbeat_ms", hb)
         o.put("heartbeat_age_ms", if (hb > 0) now - hb else -1L)
         o.put("thread_alive", thread?.isAlive ?: false)
+        o.put("last_crash_ms", prefs(ctx).getLong(KEY_LAST_CRASH, 0L))
+        o.put("last_stop_ms", prefs(ctx).getLong(KEY_LAST_STOP, 0L))
         return o
     }
 }

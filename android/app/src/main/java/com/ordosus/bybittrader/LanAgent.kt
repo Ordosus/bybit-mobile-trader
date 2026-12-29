@@ -20,7 +20,8 @@ import java.net.Socket
  *            "start_engine" | "stop_engine" | "engine_status" | "signal" |
  *            "watcher_status" | "watcher_probe" | "engine_diag" | "app_version" |
  *            "place_order" | "cancel_order" | "orders" | "set_stop" |
- *            "adopt_positions" | "set_channel_invite"}
+ *            "adopt_positions" | "set_channel_invite" | "set_alert_channel" |
+ *            "monitor_status"}
  *
  * New app builds are installed manually via ADB (user decision 2026-12-25):
  * there is no in-app update machinery and no "update" action.
@@ -450,6 +451,47 @@ class LanAgent(private val ctx: Context) {
                     JSONObject().put("ok", true).put("action", "set_channel_invite")
                         .put("link_set", true).put("rebaseline_scheduled", true).toString()
                 }
+            }
+            "set_alert_channel" -> {
+                // v26 monitor: store the ALERT-channel invite link -- the
+                // dedicated private channel the watchdog posts alerts to
+                // (engine crash/hang, watcher stall/error). Body:
+                // {"link": "https://t.me/+..."} -- saved to
+                // filesDir/alert_channel_invite.txt, then materialized
+                // immediately so the response reports the resolved chat id.
+                val req = JSONObject(body)
+                val link = req.optString("link")
+                if (link.isBlank()) {
+                    JSONObject().put("ok", false).put("action", "set_alert_channel")
+                        .put("error", "missing 'link'").toString()
+                } else {
+                    TelegramWatcher.saveAlertInvite(ctx, link)
+                    val res = TelegramWatcher.get(ctx).materializeAlert()
+                    val out = JSONObject()
+                        .put("ok", res.optBoolean("ok", false))
+                        .put("action", "set_alert_channel")
+                        .put("link_set", true)
+                    if (res.has("alert_chat_id")) out.put("alert_chat_id", res.optLong("alert_chat_id", 0L))
+                    if (res.has("error")) out.put("error", res.optString("error"))
+                    out.toString()
+                }
+            }
+            "monitor_status" -> {
+                // v26 monitor snapshot (read-only): watchdog counters +
+                // engine/watcher health + alert-channel configuration.
+                val w = TelegramWatcher.get(ctx)
+                val out = JSONObject()
+                    .put("ok", true)
+                    .put("action", "monitor_status")
+                    .put("watchdog", MonitorState.statusJson())
+                    .put("engine", EngineController.statusJson(ctx))
+                    .put("watcher", JSONObject()
+                        .put("auth_state", w.authState.name)
+                        .put("is_running", w.isRunning)
+                        .put("last_error", w.lastError ?: "")
+                        .put("alert_configured", TelegramWatcher.savedAlertInvite(ctx) != null))
+                    .put("ts", System.currentTimeMillis())
+                out.toString()
             }
             else -> """{"ok": false, "action": "$action", "error": "unknown action"}"""
         }
