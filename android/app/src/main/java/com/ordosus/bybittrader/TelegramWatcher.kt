@@ -255,6 +255,11 @@ class TelegramWatcher(private val ctx: Context) {
         // v26 monitor: alert-channel configuration (from tgwatch status).
         o.put("alert_configured", st.optBoolean("alert_configured", false))
         o.put("alert_chat_id", st.optLong("alert_chat_id", 0L))
+        // v27 monitor: scan health (consecutive failures feed the watchdog)
+        // + alert retry-queue depth (alerts lost to an outage, pending retry).
+        o.put("scan_errors", st.optInt("scan_errors", 0))
+        o.put("last_scan_error", st.optString("last_scan_error", ""))
+        o.put("alert_queue_len", st.optLong("alert_queue_len", 0L))
         return o
     }
 

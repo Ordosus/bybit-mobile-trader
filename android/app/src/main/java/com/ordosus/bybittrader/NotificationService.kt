@@ -30,6 +30,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * needs the watcher stack up; the notification is the guaranteed channel).
  * This is the phone-side replacement for PC-side phone-monitor.ps1 (the PC
  * is offline too often; user decision 2026-12-29).
+ *
+ * v27 (2026-12-30 daily check): the watcher's scan loop now self-reconnects
+ * and is time-capped (tgwatch.py), so a dropped connection heals in-loop;
+ * this watchdog additionally catches REPEATED scan failures (scan_errors
+ * threshold) -- the case where in-loop reconnect is not enough -- and failed
+ * alert DMs are queued in Python and retried after the outage ends.
  */
 class NotificationService : Service() {
 
@@ -46,6 +52,12 @@ class NotificationService : Service() {
         private const val CRASH_WINDOW_MS = 30 * 60_000L
         /** Watcher scan gap (seconds) => scan loop stalled. */
         private const val WATCHER_STALL_S = 10 * 60L
+        /** v27: consecutive failed scans => the self-reconnect is not
+         *  working (e.g. prolonged outage) -> restart + alert. With 60 s
+         *  scans + reconnect attempts this is ~5-6 min of continuous
+         *  failure; the counter resets on watcher start and on every
+         *  successful scan, so this cannot spin. */
+        private const val WATCHER_SCAN_ERROR_LIMIT = 5
         /** Same alert text fires at most once per this window. */
         private const val ALERT_THROTTLE_MS = 30 * 60_000L
         /** Engine restarts per hour before the watchdog stops auto-restarting
@@ -192,8 +204,12 @@ class NotificationService : Service() {
 
         // ---- telegram watcher ----
         val w = TelegramWatcher.get(ctx)
+        val st = w.statsJson()
         if (w.isRunning && w.authState == TelegramWatcher.AuthState.READY) {
-            val lastScan = w.statsJson().optLong("last_update_ts", 0L) // epoch seconds
+            // last_update_ts is the last SUCCESSFUL scan since v27 (failed
+            // scans no longer advance it), so this check now sees through
+            // "scanning but failing" loops -- the 12-30 blind-spot fix.
+            val lastScan = st.optLong("last_update_ts", 0L) // epoch seconds
             if (lastScan > 0 && now / 1000L - lastScan > WATCHER_STALL_S) {
                 // Scan loop stalled (the 2026-12-29 signature: READY but
                 // frozen for hours). stop() unwinds the loop; start() spawns
@@ -203,6 +219,17 @@ class NotificationService : Service() {
                 w.start()
                 MonitorState.recordWatcherRestart()
                 raiseAlert(ctx, "telegram watcher scan stalled (> 10 min) -- restart attempted")
+            } else if (st.optInt("scan_errors", 0) >= WATCHER_SCAN_ERROR_LIMIT) {
+                // v27: scans failing repeatedly -- the in-loop reconnect is
+                // not healing (prolonged outage, or a failure mode it does
+                // not cover). Restart the watcher; scan_errors resets on
+                // start, and raiseAlert throttles identical text 30 min, so
+                // this cannot spin into a restart loop.
+                w.stop()
+                Thread.sleep(3_000L)
+                w.start()
+                MonitorState.recordWatcherRestart()
+                raiseAlert(ctx, "telegram watcher scans failing repeatedly -- restart attempted")
             }
         }
         // ERROR state: alert once per transition (not every check).

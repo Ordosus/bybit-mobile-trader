@@ -23,11 +23,18 @@
 #   submit_phone(s) / submit_code(s) / submit_password(s)
 #   rebaseline()
 #   stop()
-#   send_alert(text)    -> JSON string {ok, alert_chat_id?, error?} -- post a
-#       monitor alert to the DEDICATED alert channel (v26)
+#   send_alert(text)    -> JSON string {ok, alert_chat_id?, error?, queued?}
+#       -- post a monitor alert to the DEDICATED alert channel (v26); v27:
+#       a failed send is queued (alert_queue.json) and retried automatically
+#       on later scan cycles once the connection is back
 #   materialize_alert() -> JSON string {ok, alert_chat_id?, error?} -- resolve
 #       the alert channel from the saved invite link right now
 #   set_alert_invite()  -- drop the cached alert-channel resolution
+#
+# v27 (2026-12-30): the scan loop is time-capped and self-reconnecting --
+# a dropped connection heals in-loop instead of stalling ingestion silently
+# (the 12-29/12-30 failure), scan_errors counts consecutive failures for the
+# Kotlin watchdog, and last_scan_ts advances only on successful scans.
 
 import asyncio
 import json
@@ -43,15 +50,25 @@ CHANNEL_ID = 1633253042
 SCAN_INTERVAL = 60      # seconds between channel scans (PC watcher uses 120;
                         # 60 keeps signal latency low at negligible battery cost)
 PROBE_TIMEOUT = 15      # seconds, hard cap for probe()/rebaseline()
+SCAN_TIMEOUT_S = 60     # v27: hard cap for ONE scan -- a stale connection can
+                        # hang the iter_messages await forever (the
+                        # 2026-12-29 signature); on timeout the loop treats it
+                        # as a scan failure and forces a reconnect.
+ALERT_QUEUE_MAX = 10    # v27: pending alert texts kept for retry after an
+                        # outage (oldest dropped past this cap)
 
 # State snapshot read by Java via status_json(). "state" uses exactly the
 # TelegramWatcher.AuthState names so the Kotlin side maps them 1:1.
 _state = {
     "state": "NOT_STARTED",
     "error": "",
-    "last_scan_ts": 0,        # epoch seconds of the newest completed scan
+    "last_scan_ts": 0,        # epoch seconds of the newest SUCCESSFUL scan
+                              # (v27: no longer advanced on failed scans --
+                              # the stall watchdog must see through failures)
     "msgs_reported": 0,       # messages handed to the bridge since start
     "channel_resolved": False,
+    "scan_errors": 0,         # v27: CONSECUTIVE failed scans (reset on success)
+    "last_scan_error": "",    # v27: text of the most recent scan failure
 }
 
 _files_dir = ""
@@ -73,6 +90,13 @@ _alert_chat_id = 0
 _q_phone = queue.Queue()
 _q_code = queue.Queue()
 _q_pw = queue.Queue()
+
+# v27 alert retry queue: alerts that failed to post (network outage at fire
+# time -- e.g. the 2026-12-30 engine-hang DM that never reached the channel)
+# are kept here and flushed on later scan cycles once the connection is back.
+# Persisted to alert_queue.json so an app restart does not lose them.
+_alert_queue = []
+_alert_q_lock = threading.Lock()
 
 
 def _fmt_exc(e):
@@ -322,13 +346,41 @@ async def _main(files_dir, last_id, bridge):
         # re-resolves every cycle while _entity stays None.
         _set_error(_fmt_exc(e))
 
+    # v27: reset scan health + load any alerts queued while the app was down.
+    _state["scan_errors"] = 0
+    _state["last_scan_error"] = ""
+    _load_alert_queue()
+
     # ---- scan loop (mirrors scan_signals.py: iter_messages + id filter)
+    # v27 hardening (2026-12-30 daily check): each scan is time-capped --
+    # a stale connection can hang the await forever with no exception (the
+    # 12-29 signature that stalled ingestion for 21 h). On ANY failure (error
+    # or timeout) the loop forces a fresh connection, so a dropped connection
+    # self-heals instead of stalling silently; scan_errors counts consecutive
+    # failures (the Kotlin watchdog alerts/restarts past a threshold), and
+    # last_scan_ts advances ONLY on success -- the stall watchdog can no
+    # longer be blinded by "scanning but failing" cycles.
     while not _stop.is_set():
         try:
-            await _scan_once()
+            await asyncio.wait_for(_scan_once(), timeout=SCAN_TIMEOUT_S)
+            _state["scan_errors"] = 0
+            _state["last_scan_error"] = ""
+            await _flush_alert_queue()  # never raises; keeps queue on failure
         except Exception as e:
+            _state["scan_errors"] += 1
+            _state["last_scan_error"] = _fmt_exc(e)
             _set_error(_fmt_exc(e))
-            _state["last_scan_ts"] = int(time.time())
+            # is_connected() can lie about a dead socket, so force a fresh
+            # connection after every failed scan (disconnect may itself fail;
+            # that is fine -- connect() below is what matters).
+            try:
+                await _client.disconnect()
+            except Exception:
+                pass
+            try:
+                await _client.connect()
+            except Exception as ce:
+                _state["last_scan_error"] += " | reconnect: %s" % _fmt_exc(ce)
         await _sleep_checked(SCAN_INTERVAL)
 
     await _client.disconnect()
@@ -368,6 +420,9 @@ def status_json():
     # (LAN monitor_status) so the PC can verify alerts are armed.
     st["alert_configured"] = _saved_alert_invite() is not None
     st["alert_chat_id"] = _alert_chat_id
+    # v27 monitor: scan health + alert queue depth (LAN watcher_status).
+    with _alert_q_lock:
+        st["alert_queue_len"] = len(_alert_queue)
     return json.dumps(st)
 
 
@@ -455,19 +510,80 @@ def rebaseline():
 
 # ------------------------------------------------------------- v26 alert channel
 
+def _alert_queue_path():
+    return os.path.join(_files_dir, "alert_queue.json")
+
+
+def _load_alert_queue():
+    # Called once per watcher start: restores alerts queued before a restart.
+    global _alert_queue
+    try:
+        with open(_alert_queue_path(), "r", encoding="utf-8") as f:
+            q = json.load(f)
+        if isinstance(q, list):
+            _alert_queue = [str(x) for x in q][-ALERT_QUEUE_MAX:]
+    except Exception:
+        _alert_queue = []
+
+
+def _save_alert_queue():
+    try:
+        with open(_alert_queue_path(), "w", encoding="utf-8") as f:
+            json.dump(_alert_queue, f, ensure_ascii=False)
+    except Exception as e:
+        print("alert queue save failed: %s" % e)
+
+
+def _queue_alert(text):
+    with _alert_q_lock:
+        if text not in _alert_queue:
+            _alert_queue.append(text)
+        del _alert_queue[:-ALERT_QUEUE_MAX]  # keep the newest ALERT_QUEUE_MAX
+        _save_alert_queue()
+
+
+async def _flush_alert_queue():
+    # Retry pending alerts after an outage. Never raises: failures simply
+    # stay queued for the next cycle.
+    with _alert_q_lock:
+        pending = list(_alert_queue)
+    if not pending:
+        return
+    for text in pending:
+        try:
+            await _post_alert(text)
+        except Exception:
+            continue
+        with _alert_q_lock:
+            try:
+                _alert_queue.remove(text)
+            except ValueError:
+                pass
+            _save_alert_queue()
+
+
+async def _post_alert(text):
+    # Core send: raises on ANY failure (queueing/retry handled by callers).
+    if _client is None:
+        raise RuntimeError("watcher initializing")
+    if not _client.is_connected():
+        await _client.connect()
+    entity = _alert_entity if _alert_entity is not None else await _resolve_alert_channel()
+    await _client.send_message(entity, text)
+
+
 async def _send_alert(text):
     out = {"ok": False}
     try:
-        if _client is None:
-            raise RuntimeError("watcher initializing")
-        if not _client.is_connected():
-            await _client.connect()
-        entity = _alert_entity if _alert_entity is not None else await _resolve_alert_channel()
-        await _client.send_message(entity, text)
+        await _post_alert(text)
         out["ok"] = True
         out["alert_chat_id"] = _alert_chat_id
     except Exception as e:
         out["error"] = _fmt_exc(e)
+        # v27: queue for retry -- flushed on later scan cycles once the
+        # connection is back (the 12-30 hang-alert DM was lost this way).
+        _queue_alert(text)
+        out["queued"] = True
     return json.dumps(out)
 
 
