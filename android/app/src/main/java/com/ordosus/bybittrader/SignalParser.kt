@@ -1,5 +1,6 @@
 package com.ordosus.bybittrader
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -59,10 +60,14 @@ object SignalParser {
             if (v.isNotEmpty()) sig.put("entry", v)
         }
 
-        // numeric fields: split on whitespace, ',' -> '.', parse Double
-        parseNumList(DCA_RE.find(t)?.groupValues?.get(1))?.let { sig.put("dca", it) }
-        parseNumList(TARGETS_RE.find(t)?.groupValues?.get(1))?.let { sig.put("targets", it) }
-        parseNumList(STOP_RE.find(t)?.groupValues?.get(1))?.let { sig.put("stop", it) }
+        // numeric fields: split on whitespace, ',' -> '.', parse Double.
+        // Wrapped in explicit JSONArrays -- the engine's signalFromJson reads
+        // these with optJSONArray, which returns null for a raw Kotlin List;
+        // that silent null made targets fall back to [0.0] and stop to 0.0
+        // (the 2026-12-30 XAUT/ETHFI instant-break-even + SL-at-zero bug).
+        parseNumList(DCA_RE.find(t)?.groupValues?.get(1))?.let { sig.put("dca", numArr(it)) }
+        parseNumList(TARGETS_RE.find(t)?.groupValues?.get(1))?.let { sig.put("targets", numArr(it)) }
+        parseNumList(STOP_RE.find(t)?.groupValues?.get(1))?.let { sig.put("stop", numArr(it)) }
 
         // only count as signal if at least one numeric field parsed
         val hasNumeric = sig.has("dca") || sig.has("targets") || sig.has("stop")
@@ -84,6 +89,16 @@ object SignalParser {
             .filter { it.isNotEmpty() }
             .mapNotNull { it.replace(",", ".").toDoubleOrNull() }
         return if (nums.isEmpty()) null else nums
+    }
+
+    /** Wrap parsed numbers in an explicit JSONArray so the engine's
+     *  optJSONArray-based reader sees a real array. A raw Kotlin List stored
+     *  via put() reads back as null through optJSONArray, which silently
+     *  triggered the [0.0] / 0.0 fallbacks in signalFromJson. */
+    private fun numArr(nums: List<Double>): JSONArray {
+        val a = JSONArray()
+        nums.forEach { a.put(it) }
+        return a
     }
 
     // Profit-update posts (user rule 2026-12-27): pair+side header plus a

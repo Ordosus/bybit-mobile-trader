@@ -1137,6 +1137,48 @@ class TradingEngine(private val ctx: Context) {
                     p.put("dca_order_id", JSONObject.NULL)
                     log("dca_filled", "symbol" to sym, "qty" to pos)
                 }
+                // Rung-fill break-even (user rule 2026-12-31): a size DECREASE
+                // means a reduce-only TP rung filled on the exchange. If that
+                // rung is gone from the open-order list (Bybit's realtime
+                // endpoint drops filled orders) and break-even is not armed yet,
+                // the first target has traded -> move SL to fee-adjusted
+                // break-even and cancel any resting DCA (standing rule). This
+                // is exchange-side and catches the fast wicks the 15-s price
+                // poll misses (the 2026-12-30 DOGE case). A manual partial
+                // close also shrinks the size, but its rungs stay resting --
+                // requiring a recorded rung id to be gone keeps that from
+                // tripping break-even.
+                if (kotlin.math.abs(pos) < kotlin.math.abs(oldQty) && !p.optBoolean("be_done")) {
+                    val openIds = openOrderIds(sym)
+                    val tpArr = p.optJSONArray("tp_ids")
+                    var rungFilled = false
+                    if (tpArr != null) {
+                        for (i in 0 until tpArr.length()) {
+                            val id = tpArr.optString(i, "")
+                            if (id.isNotEmpty() && id != "null" && !openIds.contains(id)) {
+                                rungFilled = true
+                                break
+                            }
+                        }
+                    }
+                    if (rungFilled) {
+                        p.put("be_done", true)
+                        val d = dcaIdOf(p)
+                        if (d.isNotEmpty()) {
+                            try {
+                                client.cancelOrder(sym, d)
+                                p.put("dca_order_id", JSONObject.NULL)
+                                log("dca_cancelled_first_target", "symbol" to sym)
+                            } catch (e: Exception) {
+                                log("dca_cancel_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+                            }
+                        }
+                        val avgForBe = exAvg ?: p.optDouble("avg_px", 0.0)
+                        val bePx = feeAdjustedBe(avgForBe, p.optString("side"))
+                        log("sl_breakeven_moved", "symbol" to sym, "price" to bePx,
+                            "source" to "tp_rung_fill")
+                    }
+                }
                 val cur = tickerPrice(sym)
                 val targets = posTargets(p)
                 val side = p.optString("side")
