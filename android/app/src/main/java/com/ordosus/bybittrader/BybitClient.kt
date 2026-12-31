@@ -223,16 +223,36 @@ class BybitClient(private val ctx: Context) {
 
     /**
      * POST /v5/position/trading-stop — SL/TP for the open position.
-     * Mirrors auto_trader.py set_trading_stop(takeProfit=..., stopLoss=...).
-     * Pass null for either to leave that side untouched.
+     * Default Full mode mirrors auto_trader.py set_trading_stop(takeProfit=...,
+     * stopLoss=...). Partial mode (user rule 2026-12-31: "part of position"
+     * TP sub-orders, shown that way in the Bybit UI) adds partial TP/SL orders
+     * ALONGSIDE any existing Full ones -- the API can only ADD partial orders,
+     * never modify them. When both sides are sent, Bybit requires
+     * tpSize == slSize. Pass null for a side to leave it untouched.
      */
-    fun setTradingStop(symbol: String, sl: Double?, tp: Double?): JSONObject {
+    fun setTradingStop(
+        symbol: String, sl: Double?, tp: Double?,
+        tpslMode: String = "Full",
+        tpSize: String? = null,
+        slSize: String? = null,
+        tpOrderType: String? = null,
+        slOrderType: String? = null,
+        tpLimitPrice: String? = null,
+        slLimitPrice: String? = null
+    ): JSONObject {
         val body = JSONObject()
         body.put("category", CATEGORY)
         body.put("symbol", symbol)
         body.put("positionIdx", 0)
+        body.put("tpslMode", tpslMode)
         if (sl != null) { body.put("stopLoss", sl.toString()); body.put("slTriggerBy", "LastPrice") }
         if (tp != null) { body.put("takeProfit", tp.toString()); body.put("tpTriggerBy", "LastPrice") }
+        if (tpSize != null) body.put("tpSize", tpSize)
+        if (slSize != null) body.put("slSize", slSize)
+        if (tpOrderType != null) body.put("tpOrderType", tpOrderType)
+        if (slOrderType != null) body.put("slOrderType", slOrderType)
+        if (tpLimitPrice != null) body.put("tpLimitPrice", tpLimitPrice)
+        if (slLimitPrice != null) body.put("slLimitPrice", slLimitPrice)
         return request("POST", "/v5/position/trading-stop", null, body)
     }
 

@@ -535,11 +535,16 @@ class TradingEngine(private val ctx: Context) {
 
     /** LAN `set_stop` (v13): move a position's trading-stop SL and/or TP.
      *  Req: {"symbol": "...", "sl": <price>, "tp": <price>} -- at least one
-     *  of sl/tp; both snap to tick. Used for stop changes made while the PC
-     *  pipeline is stopped (user directive 2026-12-24) and for arming
-     *  fee-adjusted break-even from the PC. When the tracked record exists,
-     *  its sig.stop is updated too, so a later ladder resync does not revert
-     *  the manual stop back to the original signal value. */
+     *  of sl/tp; both snap to tick. v29 adds partial-mode fields (user rule
+     *  2026-12-31: "part of position" TP sub-orders): "tpsl_mode": "Partial",
+     *  "tp_size"/"sl_size" (Bybit requires them equal when both sides are
+     *  sent), "tp_order_type"/"sl_order_type" (Market|Limit),
+     *  "tp_limit_price"/"sl_limit_price". A successful Partial TP is recorded
+     *  in the tracked position's `partial_tps` (price/size/order_id) so the
+     *  manage loop can fire the fee-adjusted break-even when the FIRST
+     *  partial TP fills. When the tracked record exists, its sig.stop is
+     *  updated too, so a later ladder resync does not revert the manual stop
+     *  back to the original signal value. */
     /** Fee-adjusted break-even stop price (standing rule 2026-12-23):
      *  LONG avg*(1+FEE_BUFFER), SHORT avg*(1-FEE_BUFFER), so a stop-out
      *  nets >= 0 after commissions. Resync/adopt/DCA paths must use this
@@ -552,10 +557,26 @@ class TradingEngine(private val ctx: Context) {
         if (sym.isEmpty()) return lanError("symbol required")
         val sl = req.optDouble("sl", 0.0).takeIf { it > 0.0 }
         val tp = req.optDouble("tp", 0.0).takeIf { it > 0.0 }
+        val mode = req.optString("tpsl_mode", req.optString("tpslMode", "Full"))
+        val tpSize = req.optString("tp_size", req.optString("tpSize", ""))
+            .takeIf { it.isNotEmpty() && it != "null" }
+        val slSize = req.optString("sl_size", req.optString("slSize", ""))
+            .takeIf { it.isNotEmpty() && it != "null" }
+        val tpOrderType = req.optString("tp_order_type", req.optString("tpOrderType", ""))
+            .takeIf { it.isNotEmpty() && it != "null" }
+        val slOrderType = req.optString("sl_order_type", req.optString("slOrderType", ""))
+            .takeIf { it.isNotEmpty() && it != "null" }
+        val tpLimitPrice = req.optString("tp_limit_price", req.optString("tpLimitPrice", ""))
+            .takeIf { it.isNotEmpty() && it != "null" }
+        val slLimitPrice = req.optString("sl_limit_price", req.optString("slLimitPrice", ""))
+            .takeIf { it.isNotEmpty() && it != "null" }
         if (sl == null && tp == null) return lanError("at least one of sl/tp required")
         val tick = tickOf(sym)
         val resp = try {
-            client.setTradingStop(sym, sl?.let { snapToTick(it, tick) }, tp?.let { snapToTick(it, tick) })
+            client.setTradingStop(sym,
+                sl?.let { snapToTick(it, tick) },
+                tp?.let { snapToTick(it, tick) },
+                mode, tpSize, slSize, tpOrderType, slOrderType, tpLimitPrice, slLimitPrice)
         } catch (e: Exception) {
             return lanError("setTradingStop failed: ${(e.message ?: "unknown").take(120)}")
         }
@@ -569,12 +590,40 @@ class TradingEngine(private val ctx: Context) {
                 stopArr.put(snapToTick(sl, tick))
                 sig.put("stop", stopArr)
             }
+            // Partial TP sub-order (user rule 2026-12-31): record it so the
+            // manage loop fires the fee-adjusted break-even on the first
+            // partial fill. trading-stop returns NO order id, so match the
+            // order Bybit created in the open-order list by price + exit side
+            // (cancel the old limit rung at that price first, or the match
+            // grabs the wrong order).
+            if (retCode == 0 && tp != null && mode.equals("Partial", ignoreCase = true)) {
+                val exitSide = if (p.optString("side") == "SHORT") "Buy" else "Sell"
+                var orderId = ""
+                try {
+                    for (o in client.getOrders(sym)) {
+                        val op = o.optString("price", "").toDoubleOrNull() ?: continue
+                        if (kotlin.math.abs(op - snapToTick(tp, tick)) < tick / 2.0 &&
+                            o.optString("side", "") == exitSide) {
+                            orderId = o.optString("orderId", "")
+                            break
+                        }
+                    }
+                } catch (_: Exception) { /* order list unavailable -- price-based detection only */ }
+                val arr = p.optJSONArray("partial_tps") ?: JSONArray()
+                val e = JSONObject()
+                e.put("price", snapToTick(tp, tick))
+                e.put("size", tpSize ?: "")
+                e.put("order_id", if (orderId.isEmpty()) JSONObject.NULL else orderId)
+                arr.put(e)
+                p.put("partial_tps", arr)
+            }
             saveState()
-            log("stop_set_lan", "symbol" to sym, "sl" to (sl ?: 0.0), "tp" to (tp ?: 0.0), "retCode" to retCode)
+            log("stop_set_lan", "symbol" to sym, "sl" to (sl ?: 0.0), "tp" to (tp ?: 0.0),
+                "mode" to mode, "retCode" to retCode)
         }
         return JSONObject().put("ok", true).put("action", "set_stop")
             .put("symbol", sym).put("retCode", retCode)
-            .put("sl", sl ?: 0.0).put("tp", tp ?: 0.0)
+            .put("sl", sl ?: 0.0).put("tp", tp ?: 0.0).put("mode", mode)
     }
 
     /** LAN `adopt_positions` (v13): rebuild tracked-position state after a
@@ -1195,6 +1244,72 @@ class TradingEngine(private val ctx: Context) {
                 log("orders_resynced", "symbol" to sym, "qty" to pos,
                     "crossed_targets" to darrOf(crossed),
                     "retCode" to rc)
+            }
+
+            // Partial-position TP break-even (user rule 2026-12-31): positions
+            // exited partly through Partial ("part of position") TP sub-orders
+            // must fire the fee-adjusted break-even when the FIRST of them
+            // fills. Two signals: (a) a recorded partial order id gone from the
+            // open-order list = filled (exchange-side, catches fast wicks);
+            // (b) price crossed the nearest partial rung = fired (poll backstop
+            // for partial orders the list does not expose). Either way: SL to
+            // fee-adjusted break-even + cancel any resting DCA (standing rule).
+            val partialArr = p.optJSONArray("partial_tps")
+            if (partialArr != null && partialArr.length() > 0 && !p.optBoolean("be_done")) {
+                val side = p.optString("side")
+                var fired = false
+                val openIds = try { openOrderIds(sym) } catch (_: Exception) { emptySet<String>() }
+                for (i in 0 until partialArr.length()) {
+                    val e = partialArr.optJSONObject(i) ?: continue
+                    val oid = e.optString("order_id", "")
+                    if (oid.isNotEmpty() && oid != "null" && !openIds.contains(oid)) {
+                        fired = true
+                        break
+                    }
+                }
+                if (!fired) {
+                    val prices = mutableListOf<Double>()
+                    for (i in 0 until partialArr.length()) {
+                        val e = partialArr.optJSONObject(i) ?: continue
+                        val px = e.optDouble("price", 0.0)
+                        if (px > 0.0) prices.add(px)
+                    }
+                    val nearest = if (side == "LONG") prices.minOrNull() else prices.maxOrNull()
+                    if (nearest != null && nearest > 0.0) {
+                        val cur = tickerPrice(sym)
+                        fired = (side == "LONG" && cur >= nearest) || (side == "SHORT" && cur <= nearest)
+                    }
+                }
+                if (fired) {
+                    val exAvg = positionAvgPrice(sym)
+                    if (exAvg != null && exAvg > 0.0) p.put("avg_px", exAvg)
+                    val avgForBe = if (!p.isNull("avg_px")) p.optDouble("avg_px", 0.0) else 0.0
+                    val bePx = feeAdjustedBe(avgForBe, side)
+                    val far = if (side == "LONG") posTargets(p).maxOrNull() ?: 0.0
+                              else posTargets(p).minOrNull() ?: 0.0
+                    val rc = if (far > 0.0) setProtect(sym, bePx, far)
+                             else try { client.setTradingStop(sym, bePx, null); 0 }
+                                  catch (e: Exception) {
+                                      log("protect_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+                                      -1
+                                  }
+                    if (rc == 0) {
+                        p.put("be_done", true)
+                        val d = dcaIdOf(p)
+                        if (d.isNotEmpty()) {
+                            try {
+                                client.cancelOrder(sym, d)
+                                p.put("dca_order_id", JSONObject.NULL)
+                                log("dca_cancelled_first_target", "symbol" to sym)
+                            } catch (e: Exception) {
+                                log("dca_cancel_error", "symbol" to sym, "err" to (e.message ?: "").take(120))
+                            }
+                        }
+                        saveState()
+                        log("sl_breakeven_moved", "symbol" to sym, "price" to bePx,
+                            "source" to "partial_tp_first")
+                    }
+                }
             }
 
             // DCA add — two modes:
