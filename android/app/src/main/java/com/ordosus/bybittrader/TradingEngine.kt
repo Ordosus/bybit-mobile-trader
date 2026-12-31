@@ -624,7 +624,7 @@ class TradingEngine(private val ctx: Context) {
                                     !beforeIds.contains(id) && it.optString("side", "") == exitSide
                             }
                             when {
-                                fresh.size() == 1 -> orderId = fresh[0].optString("orderId", "")
+                                fresh.size == 1 -> orderId = fresh[0].optString("orderId", "")
                                 fresh.isEmpty() -> continue
                                 else -> break // ambiguous -> price fallback
                             }
