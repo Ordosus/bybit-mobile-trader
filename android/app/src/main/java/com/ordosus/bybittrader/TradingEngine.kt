@@ -572,6 +572,15 @@ class TradingEngine(private val ctx: Context) {
             .takeIf { it.isNotEmpty() && it != "null" }
         if (sl == null && tp == null) return lanError("at least one of sl/tp required")
         val tick = tickOf(sym)
+        // Partial TP: snapshot the open order ids BEFORE the call so the order
+        // Bybit creates for the sub-order can be identified afterwards by
+        // diff -- trading-stop returns no id and a Market partial order shows
+        // price 0 in the realtime list, so price matching cannot work.
+        val beforeIds: Set<String>? =
+            if (tp != null && mode.equals("Partial", ignoreCase = true))
+                try { client.getOrders(sym).map { it.optString("orderId", "") }.toSet() }
+                catch (_: Exception) { null }
+            else null
         val resp = try {
             client.setTradingStop(sym,
                 sl?.let { snapToTick(it, tick) },
@@ -580,7 +589,9 @@ class TradingEngine(private val ctx: Context) {
         } catch (e: Exception) {
             return lanError("setTradingStop failed: ${(e.message ?: "unknown").take(120)}")
         }
-        val retCode = resp.optInt("retCode", -1)
+        // request() unwraps `result` (retCode is not in it) and THROWS on
+        // retCode != 0, so reaching here means success -- report 0.
+        val retCode = 0
         val p = st.getJSONObject("positions").optJSONObject(sym)
         if (p != null) {
             p.put("sl_id", "trading-stop")
@@ -596,19 +607,43 @@ class TradingEngine(private val ctx: Context) {
             // order Bybit created in the open-order list by price + exit side
             // (cancel the old limit rung at that price first, or the match
             // grabs the wrong order).
-            if (retCode == 0 && tp != null && mode.equals("Partial", ignoreCase = true)) {
+            if (tp != null && mode.equals("Partial", ignoreCase = true)) {
                 val exitSide = if (p.optString("side") == "SHORT") "Buy" else "Sell"
                 var orderId = ""
-                try {
-                    for (o in client.getOrders(sym)) {
-                        val op = o.optString("price", "").toDoubleOrNull() ?: continue
-                        if (kotlin.math.abs(op - snapToTick(tp, tick)) < tick / 2.0 &&
-                            o.optString("side", "") == exitSide) {
-                            orderId = o.optString("orderId", "")
-                            break
-                        }
+                if (beforeIds != null) {
+                    // diff: the one new order on the exit side that was not
+                    // open before (poll briefly -- Bybit creates it async)
+                    var tries = 0
+                    while (orderId.isEmpty() && tries < 10) {
+                        Thread.sleep(300)
+                        tries++
+                        try {
+                            val fresh = client.getOrders(sym).filter {
+                                val id = it.optString("orderId", "")
+                                id.isNotEmpty() && id != "null" &&
+                                    !beforeIds.contains(id) && it.optString("side", "") == exitSide
+                            }
+                            when {
+                                fresh.size() == 1 -> orderId = fresh[0].optString("orderId", "")
+                                fresh.isEmpty() -> continue
+                                else -> break // ambiguous -> price fallback
+                            }
+                        } catch (_: Exception) { break }
                     }
-                } catch (_: Exception) { /* order list unavailable -- price-based detection only */ }
+                }
+                if (orderId.isEmpty()) {
+                    // price-match fallback (Limit-type partials carry a price)
+                    try {
+                        for (o in client.getOrders(sym)) {
+                            val op = o.optString("price", "").toDoubleOrNull() ?: continue
+                            if (kotlin.math.abs(op - snapToTick(tp, tick)) < tick / 2.0 &&
+                                o.optString("side", "") == exitSide) {
+                                orderId = o.optString("orderId", "")
+                                break
+                            }
+                        }
+                    } catch (_: Exception) { /* no id -- price-cross detection only */ }
+                }
                 val arr = p.optJSONArray("partial_tps") ?: JSONArray()
                 val e = JSONObject()
                 e.put("price", snapToTick(tp, tick))
@@ -1210,6 +1245,22 @@ class TradingEngine(private val ctx: Context) {
                             }
                         }
                     }
+                    // v29 partial sub-orders: a recorded partial order id gone
+                    // from the open list WHILE the size dropped = the first
+                    // partial TP filled -> same break-even path. The size-drop
+                    // gate keeps a resync cancel (which removes partial orders
+                    // too) from being misread as a fill.
+                    val pArr = p.optJSONArray("partial_tps")
+                    if (!rungFilled && pArr != null) {
+                        for (i in 0 until pArr.length()) {
+                            val e = pArr.optJSONObject(i) ?: continue
+                            val id = e.optString("order_id", "")
+                            if (id.isNotEmpty() && id != "null" && !openIds.contains(id)) {
+                                rungFilled = true
+                                break
+                            }
+                        }
+                    }
                     if (rungFilled) {
                         p.put("be_done", true)
                         val d = dcaIdOf(p)
@@ -1239,6 +1290,11 @@ class TradingEngine(private val ctx: Context) {
                 val (tpIds, rc) = syncOrders(sym, pos, side, targets, sigStop(p), slPx)
                 p.put("qty", pos)
                 p.put("tp_ids", arrOf(tpIds))
+                // The resync cancelled the partial sub-orders along with
+                // everything else and rebuilt a standard ladder -- drop their
+                // stale records so a later size drop is not misread as a
+                // partial fill.
+                if (p.has("partial_tps")) p.put("partial_tps", JSONArray())
                 if (rc == 0) p.put("sl_id", "trading-stop") else p.put("sl_id", JSONObject.NULL)
                 saveState()
                 log("orders_resynced", "symbol" to sym, "qty" to pos,
@@ -1246,39 +1302,28 @@ class TradingEngine(private val ctx: Context) {
                     "retCode" to rc)
             }
 
-            // Partial-position TP break-even (user rule 2026-12-31): positions
-            // exited partly through Partial ("part of position") TP sub-orders
-            // must fire the fee-adjusted break-even when the FIRST of them
-            // fills. Two signals: (a) a recorded partial order id gone from the
-            // open-order list = filled (exchange-side, catches fast wicks);
-            // (b) price crossed the nearest partial rung = fired (poll backstop
-            // for partial orders the list does not expose). Either way: SL to
+            // Partial-position TP break-even, price-cross backstop (user rule
+            // 2026-12-31): positions exited partly through Partial ("part of
+            // position") TP sub-orders must fire the fee-adjusted break-even
+            // when the FIRST of them fills. The order-id fill detection lives
+            // in the size-change branch above (the size-drop gate keeps a
+            // resync cancel from being misread as a fill); this block covers
+            // the plain price cross for every loop tick. Either way: SL to
             // fee-adjusted break-even + cancel any resting DCA (standing rule).
             val partialArr = p.optJSONArray("partial_tps")
             if (partialArr != null && partialArr.length() > 0 && !p.optBoolean("be_done")) {
                 val side = p.optString("side")
                 var fired = false
-                val openIds = try { openOrderIds(sym) } catch (_: Exception) { emptySet<String>() }
+                val prices = mutableListOf<Double>()
                 for (i in 0 until partialArr.length()) {
                     val e = partialArr.optJSONObject(i) ?: continue
-                    val oid = e.optString("order_id", "")
-                    if (oid.isNotEmpty() && oid != "null" && !openIds.contains(oid)) {
-                        fired = true
-                        break
-                    }
+                    val px = e.optDouble("price", 0.0)
+                    if (px > 0.0) prices.add(px)
                 }
-                if (!fired) {
-                    val prices = mutableListOf<Double>()
-                    for (i in 0 until partialArr.length()) {
-                        val e = partialArr.optJSONObject(i) ?: continue
-                        val px = e.optDouble("price", 0.0)
-                        if (px > 0.0) prices.add(px)
-                    }
-                    val nearest = if (side == "LONG") prices.minOrNull() else prices.maxOrNull()
-                    if (nearest != null && nearest > 0.0) {
-                        val cur = tickerPrice(sym)
-                        fired = (side == "LONG" && cur >= nearest) || (side == "SHORT" && cur <= nearest)
-                    }
+                val nearest = if (side == "LONG") prices.minOrNull() else prices.maxOrNull()
+                if (nearest != null && nearest > 0.0) {
+                    val cur = tickerPrice(sym)
+                    fired = (side == "LONG" && cur >= nearest) || (side == "SHORT" && cur <= nearest)
                 }
                 if (fired) {
                     val exAvg = positionAvgPrice(sym)
