@@ -1,26 +1,26 @@
 {
-  "version": 28,
-  "updated": "2026-12-31T07:35:00Z",
-  "min_app_version": 1,
-  "components": {
-    "android_app": {
-      "version": 28,
-      "artifact": "android/bybit-mobile-trader.apk",
-      "sha256": "188b8171fadd18e83bd687b60f4d11d361a0a5a3c7fce6bc528f5a896113d325"
-    },
-    "trader_engine": {
-      "version": 1,
-      "paths": [
-        "src/bybit/",
-        "src/telegram/"
-      ]
-    },
-    "scripts": {
-      "version": 1,
-      "paths": [
-        "scripts/"
-      ]
-    }
-  },
-  "notes": "Version registry only. The phone app no longer reads this manifest -- installs are manual via ADB (user decision 2026-12-25; releases v9-v17 were deleted, v8 is the last pre-strip release). CI tags release v<components.android_app.version> with the built APK (APK bucket for PC download) and auto-fills sha256 after each build ([skip ci] commit) for download verification."
+    "version":  29,
+    "updated":  "2026-12-31T09:26:05Z",
+    "min_app_version":  1,
+    "components":  {
+                       "android_app":  {
+                                           "version":  29,
+                                           "artifact":  "android/bybit-mobile-trader.apk",
+                                           "sha256":  "188b8171fadd18e83bd687b60f4d11d361a0a5a3c7fce6bc528f5a896113d325"
+                                       },
+                       "trader_engine":  {
+                                             "version":  1,
+                                             "paths":  [
+                                                           "src/bybit/",
+                                                           "src/telegram/"
+                                                       ]
+                                         },
+                       "scripts":  {
+                                       "version":  1,
+                                       "paths":  [
+                                                     "scripts/"
+                                                 ]
+                                   }
+                   },
+    "notes":  "Version registry only. The phone app no longer reads this manifest -- installs are manual via ADB (user decision 2026-12-25; releases v9-v17 were deleted, v8 is the last pre-strip release). CI tags release v\u003ccomponents.android_app.version\u003e with the built APK (APK bucket for PC download) and auto-fills sha256 after each build ([skip ci] commit) for download verification."
 }
