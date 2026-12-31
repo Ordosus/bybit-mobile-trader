@@ -19,11 +19,14 @@ import kotlin.math.round
  *    set-leverage, which it never does on this account), floor 5 USDT, qty in
  *    token units rounded UP to the lot step, min 1 token;
  *  - price cap: signals whose token price > 100 USDT are skipped;
- *  - new positions: market entry -> DCA add pre-placed as GTC Limit at the
- *    Усреднение level (100% of initial size, NOT reduce-only, orderId tracked)
- *    -> TP ladder rungs at all targets (lot-step aligned, last rung at the
- *    farthest target) -> trading-stop carrying SL + TP backstop at the farthest
- *    target;
+ *  - new positions: TWO entry modes (user rule 2027-01-01) --
+ *    market entry ("Вход: по рынку") -> DCA add pre-placed as GTC Limit at
+ *    the Усреднение level (100% of initial size, NOT reduce-only, orderId
+ *    tracked); limit entry ("Вход: лимитки P1 P2") -> one GTC Limit order
+ *    per level (qty split, NO DCA armed), tracked as pending until the
+ *    manage loop adopts the first fill -> TP ladder rungs at all targets
+ *    (lot-step aligned, last rung at the farthest target) -> trading-stop
+ *    carrying SL + TP backstop at the farthest target;
  *  - 15-s manage loop: DCA limit armed/re-arm + market-watch fallback, size
  *    mismatch resync (avg_px from exchange), fee-adjusted break-even
  *    (FEE_BUFFER 0.003 on the favorable side), TAKE 25% lot-aligned cut,
@@ -943,6 +946,14 @@ class TradingEngine(private val ctx: Context) {
             return
         }
         val side = if (sig.side == "LONG") "Buy" else "Sell"
+        // Limit-entry signals (user rule 2027-01-01): "Вход: лимитки P1 P2"
+        // -> GTC Limit orders at the signal levels, NO DCA armed (limit
+        // signals never carry Усреднение). Market signals keep the classic
+        // market + DCA-limit path below. If every limit placement fails the
+        // signal falls through to the market path (same fallback philosophy
+        // as the DCA-limit path).
+        val levels = parseEntryLevels(sig.entry)
+        if (levels.isNotEmpty() && openLimitEntry(sig, side, contracts, levels)) return
         val r = placeOrderSafe(sym, side, "Market", fmtNum(contracts), null, false)
         log("entry_placed", "symbol" to sym, "side" to side, "qty" to contracts,
             "orderId" to r.orderId, "retCode" to r.retCode)
@@ -985,6 +996,132 @@ class TradingEngine(private val ctx: Context) {
         log("position_open", "symbol" to sym, "qty" to pos,
             "sl" to (if (rc == 0) "trading-stop" else null),
             "tps" to tpIds, "dca_order_id" to dcaOrderId)
+    }
+
+    // ------------------------------------------------- limit-entry signals
+
+    /** Entry levels from the raw Вход text: "лимитки 0.000914 0.000891" ->
+     *  [0.000914, 0.000891]. "по рынку" / "market" / empty / no numbers ->
+     *  empty list = market entry (the classic market + DCA path). */
+    private fun parseEntryLevels(entry: String): List<Double> {
+        val low = entry.lowercase()
+        if (low.contains("рынку") || low.contains("market")) return emptyList()
+        val nums = parseNums(entry)
+        return if (nums.isEmpty()) emptyList() else nums
+    }
+
+    /** Limit-entry signal placement (user rule 2027-01-01): one GTC Limit
+     *  order per entry level (qty split across levels, lot-step floored, the
+     *  last level takes the remainder), NOT reduce-only, prices tick-snapped.
+     *  NO DCA is armed for these signals (rule: skip DCA arming on
+     *  limit-entry signals -- limit signals never carry Усреднение). Every
+     *  placed order gets the 12-hour auto-cancel watch (new-signal order
+     *  rule). The tracked record stays pending (qty 0) until the manage loop
+     *  sees the first fill. Returns true when at least one entry order is
+     *  armed; false = caller falls back to the market path. */
+    private fun openLimitEntry(
+        sig: Signal, side: String, contracts: Double, levels: List<Double>
+    ): Boolean {
+        val sym = sig.symbol()
+        val qtyStep = qtyStepOf(sym)
+        val tick = tickOf(sym)
+        val price = tickerPrice(sym)
+        val ids = mutableListOf<String>()
+        var left = contracts
+        for (i in levels.indices) {
+            val share = if (i == levels.lastIndex) left
+                        else floorToStep(contracts / levels.size, qtyStep)
+            if (share < qtyStep) {
+                log("entry_level_skipped", "symbol" to sym, "level" to levels[i],
+                    "reason" to "below lot step")
+                continue
+            }
+            if (share * price < 5.0) { // Bybit min entry notional (entries are not reduce-only)
+                log("entry_level_skipped", "symbol" to sym, "level" to levels[i],
+                    "reason" to "min notional")
+                continue
+            }
+            val r = placeOrderSafe(sym, side, "Limit", fmtNum(share),
+                fmtNum(snapToTick(levels[i], tick)), false, "GTC")
+            if (r.ok && r.orderId != null) {
+                ids.add(r.orderId!!)
+                left -= share
+                log("entry_limit_placed", "symbol" to sym, "side" to side,
+                    "orderId" to r.orderId, "qty" to share, "price" to levels[i])
+            } else {
+                log("entry_limit_failed", "symbol" to sym, "level" to levels[i],
+                    "retCode" to r.retCode, "err" to r.msg.take(120))
+            }
+        }
+        if (ids.isEmpty()) return false
+        // 12-hour auto-cancel watch (user rule: limit orders from NEW signals)
+        val cancelAt = System.currentTimeMillis() + 12 * 3_600_000L
+        val arr = st.optJSONArray("watch_orders") ?: JSONArray()
+        for (id in ids) {
+            arr.put(JSONObject().put("order_id", id).put("symbol", sym).put("cancel_at_ms", cancelAt))
+        }
+        st.put("watch_orders", arr)
+        val idsArr = JSONArray()
+        ids.forEach { idsArr.put(it) }
+        val p = JSONObject()
+            .put("pair", sig.pair).put("side", sig.side)
+            .put("qty", 0.0).put("init_qty", contracts)
+            .put("avg_px", JSONObject.NULL)
+            .put("pending_entry", true)
+            .put("be_done", false).put("dca_done", false)
+            .put("dca_px", JSONObject.NULL).put("dca_order_id", JSONObject.NULL)
+            .put("sl_id", JSONObject.NULL)
+            .put("tp_ids", JSONArray())
+            .put("entry_order_ids", idsArr)
+            .put("sig", sig.sigJson())
+        st.getJSONObject("positions").put(sym, p)
+        saveState()
+        log("entry_limits_placed", "symbol" to sym, "qty_total" to contracts,
+            "levels" to darrOf(levels), "orderIds" to ids)
+        return true
+    }
+
+    /** Manage loop for a pending limit entry (user rule 2027-01-01): while
+     *  the record has no exchange position yet, watch the entry limit orders.
+     *  First fill -> adopt the position at the exchange size and build the
+     *  TP ladder + trading-stop (the surviving entry level stays armed; a
+     *  later fill is handled by the normal size-change resync). All entry
+     *  orders gone with no position -> the entry expired (12-h auto-cancel
+     *  or manual cancel): sweep and untrack. */
+    private fun managePendingEntry(sym: String, p: JSONObject) {
+        val pos = positionOf(sym)
+        if (kotlin.math.abs(pos) > 0.0) {
+            val exAvg = positionAvgPrice(sym) ?: tickerPrice(sym)
+            val side = p.optString("side")
+            val targets = posTargets(p)
+            val tpIds = placeTps(sym, pos, targets, tickOf(sym), qtyStepOf(sym))
+            val far = if (side == "LONG") targets.maxOrNull() ?: 0.0 else targets.minOrNull() ?: 0.0
+            val rc = setProtect(sym, sigStop(p), far)
+            p.put("qty", pos)
+            if (exAvg != null && exAvg > 0.0) p.put("avg_px", exAvg)
+            p.put("pending_entry", false)
+            p.put("tp_ids", arrOf(tpIds))
+            if (rc == 0) p.put("sl_id", "trading-stop") else p.put("sl_id", JSONObject.NULL)
+            saveState()
+            log("entry_filled", "symbol" to sym, "qty" to pos, "avg" to exAvg,
+                "sl" to (if (rc == 0) "trading-stop" else null), "tps" to tpIds)
+            return
+        }
+        val openIds = openOrderIds(sym)
+        val arr = p.optJSONArray("entry_order_ids")
+        var anyAlive = false
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i, "")
+                if (id.isNotEmpty() && id != "null" && openIds.contains(id)) { anyAlive = true; break }
+            }
+        }
+        if (!anyAlive) {
+            cancelAllOrders(sym) // sweep stragglers (phantoms etc.)
+            st.getJSONObject("positions").remove(sym)
+            saveState()
+            log("entry_expired", "symbol" to sym)
+        }
     }
 
     // ------------------------------------------------- update-post handling
@@ -1200,6 +1337,13 @@ class TradingEngine(private val ctx: Context) {
 
         for (sym in syms) {
             val p = positions.optJSONObject(sym) ?: continue
+            // Pending limit entry (user rule 2027-01-01): handled separately --
+            // the pos==0 branch below would cancel the resting entry orders
+            // and untrack the record before the entry ever fills.
+            if (p.optBoolean("pending_entry")) {
+                managePendingEntry(sym, p)
+                continue
+            }
             val pos = positionOf(sym)
             if (pos == 0.0) {
                 cancelAllOrders(sym)
